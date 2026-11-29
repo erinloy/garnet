@@ -253,6 +253,7 @@ namespace Tsavorite.core
                     if (link >= line) past++;
                     into = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(link);
                 }
+                MarkChainDirty(j);
                 foreach (var a in chain)
                 {
                     if (targets.Contains(a)) continue;
@@ -309,6 +310,7 @@ namespace Tsavorite.core
                             if (!pool.TryPop(out var to)) { s++; break; }
                             Buffer.MemoryCopy((void*)overflowBucketsAllocator.GetPhysicalAddress(next), (void*)overflowBucketsAllocator.GetPhysicalAddress(to), sizeof(HashBucket), sizeof(HashBucket));
                             overflow = (overflow & ~LogAddress.kAddressBitMask) | to;
+                            MarkChainDirty(j);
                             next = to;
                             m++;
                         }

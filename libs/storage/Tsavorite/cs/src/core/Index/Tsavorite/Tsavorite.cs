@@ -91,6 +91,9 @@ namespace Tsavorite.core
         /// </summary>
         public long OverflowBucketCount => overflowBucketsAllocator.GetMaxValidAddress();
 
+        /// <summary>Overflow buckets handed out from the free list still holding a former chain's words (cleared before linking).</summary>
+        public long OverflowDirtyReuses => overflowBucketsAllocator.DirtyReuses;
+
         /// <summary>
         /// Size of the in-use overflow buckets in bytes (#overflow buckets * <see cref="IndexBucketSizeBytes"/>).
         /// </summary>

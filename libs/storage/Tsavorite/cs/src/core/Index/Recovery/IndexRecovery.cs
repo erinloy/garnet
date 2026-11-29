@@ -181,12 +181,14 @@ namespace Tsavorite.core
                         if (address != LogAddress.kInvalidAddress && address >= logFinalAddress)
                         {
                             b->bucket_entries[bucket_entry] = 0;
+                            MarkChainDirty(bucket);   // an image open: the cleared entry is written at the next take
                             partScrubbed++;
                         }
                         else if (address > LogAddress.kTempInvalidAddress && (address & (Constants.kRecordAlignment - 1)) != 0)   // kTempInvalid is a tag reserved with no record yet, not a link
                         {
                             if (named.Count < MisalignedNamed) named.Enqueue((bucket, entry.Tag, address));
                             b->bucket_entries[bucket_entry] = 0;
+                            MarkChainDirty(bucket);
                             partMisaligned++;
                         }
                     }

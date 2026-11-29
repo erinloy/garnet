@@ -1,0 +1,263 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.Runtime.InteropServices;
+
+namespace Tsavorite.core
+{
+    /// <summary>What an index image's header says of the take it holds: the take's number, the table it copied, the overflow buckets it
+    /// names, the log address a recovery replays from, the clean census of what it copied, and the log's tail when the copy ended: a log
+    /// checkpoint pairs with the image only when its final address is at or past that tail.</summary>
+    public readonly record struct IndexImageHeader(long Take, long MainBuckets, ulong AlignedMainBytes, long OverflowBuckets, long StartAddress,
+                                                   CleanIndexCheckpointCensus Census, long FinalAddress = 0);
+
+    /// <summary>
+    /// AN INDEX IMAGE KEPT CURRENT IN PLACE (rg 11-20, plan:unit/a-cold-chunk-index-opens-without-reading-its-table, step 2).
+    ///
+    /// <para>The image is one file: a header of two slots, then the table in the index checkpoint's layout. A take copies the chains marked
+    /// since the last take. A partial take is first written whole to a redo file and flushed, then written into the image in place, then the
+    /// header slot of its parity is written and flushed. A kill anywhere leaves either the last take's image with a torn or stale redo (the
+    /// redo's hash or its take number refuses it), or a complete redo that <see cref="Open"/> applies again: an apply writes the same bytes
+    /// at the same offsets, so applying twice is applying once. A whole take (the first, or after the table was swapped) writes the image
+    /// directly behind a header that names no take, so a kill mid-way leaves no image at all, never a mixed one.</para>
+    /// </summary>
+    public sealed unsafe class IndexImageFile : IIndexImageSink, IDisposable
+    {
+        internal const int HeaderBytes = 4096, SlotBytes = 512, BucketBytes = Constants.kEntriesPerBucket * sizeof(long), EntryBytes = 8 + BucketBytes;
+        const ulong HeaderMagic = 0x3147_4D49_5844_4E49, RedoMagic = 0x3147_4D49_4F44_4552;   // "INDXIMG1", "REDOIMG1"
+        const int HeaderFields = 12;
+
+        readonly FileStream image, redo;
+        IndexImageHeader? current;
+        long lastTake;
+
+        // the take being copied
+        bool whole;
+        long mainBuckets;
+        ulong alignedMainBytes;
+        byte[] entries = new byte[EntryBytes * 64];
+        int entryCount;
+
+        /// <summary>A test's kill: called at each named step of a take; a throw there leaves the files as a kill at that step would.</summary>
+        internal Action<string> KillAt;
+
+        IndexImageFile(string path)
+        {
+            image = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+            redo = new FileStream(path + ".redo", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.None);
+        }
+
+        /// <summary>The take the image holds, or null when it holds none (never written, or a whole take was cut).</summary>
+        public IndexImageHeader? Current => current;
+
+        /// <summary>The image's path, whose table starts at <see cref="HeaderBytes"/>.</summary>
+        public string Path => image.Name;
+
+        /// <summary>Opens the image at <paramref name="path"/> and finishes the take its redo holds if the kill came after the redo was flushed.</summary>
+        public static IndexImageFile Open(string path)
+        {
+            var file = new IndexImageFile(path);
+            try
+            {
+                file.current = file.ReadHeader();
+                file.lastTake = file.current?.Take ?? 0;
+                file.ApplyRedoIfNext();
+                return file;
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Copies the chains marked since the last take into the image and makes it current; returns what the copy took.
+        /// <paramref name="startAddress"/> is the log address from which a recovery from this image replays: at or before the address the
+        /// log had reached when the copy began, as an index checkpoint's start address is.
+        /// </summary>
+        public DirtyChainsCopy Take<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, long startAddress, int sectorSize)
+            where TStoreFunctions : IStoreFunctions
+            where TAllocator : IAllocator<TStoreFunctions>
+        {
+            if (current is null) store.MarkImageWhole();   // the file holds no take: no partial copy can patch it
+            entryCount = 0;
+            var take = Math.Max(current?.Take ?? 0, lastTake) + 1;   // never reused, so a redo left from before a whole take matches none
+            var copy = store.CopyDirtyChains(this, sectorSize);
+            var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
+            if (copy.Whole) WriteWhole(header);
+            else WritePartial(header);
+            (current, lastTake) = (header, take);
+            return copy;
+        }
+
+        void IIndexImageSink.Begin(bool whole, long mainBuckets, ulong alignedMainBytes)
+        {
+            (this.whole, this.mainBuckets, this.alignedMainBytes) = (whole, mainBuckets, alignedMainBytes);
+            if (!whole) return;
+            redo.SetLength(0);   // a redo patches the take before it; none comes before a whole take
+            redo.Flush(flushToDisk: true);
+            WriteSlots(null);    // from here the file names no take until the whole copy is written and flushed
+        }
+
+        void IIndexImageSink.Bucket(ulong offset, HashBucket* bucket)
+        {
+            if (whole)
+            {
+                image.Position = HeaderBytes + (long)offset;
+                image.Write(new ReadOnlySpan<byte>(bucket, BucketBytes));
+                return;
+            }
+            if ((entryCount + 1) * EntryBytes > entries.Length) Array.Resize(ref entries, entries.Length * 2);
+            var at = entries.AsSpan(entryCount++ * EntryBytes, EntryBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(at, offset);
+            new ReadOnlySpan<byte>(bucket, BucketBytes).CopyTo(at[8..]);
+        }
+
+        void WriteWhole(IndexImageHeader header)
+        {
+            KillAt?.Invoke("whole-written");
+            image.Flush(flushToDisk: true);
+            KillAt?.Invoke("whole-flushed");
+            WriteSlots(header);
+        }
+
+        void WritePartial(IndexImageHeader header)
+        {
+            // the redo: magic, header, count, entries, hash of all that came before it
+            var body = 8 + HeaderFields * 8 + 8 + entryCount * EntryBytes;
+            var record = new byte[body + 8];
+            BinaryPrimitives.WriteUInt64LittleEndian(record, RedoMagic);
+            WriteHeaderFields(record.AsSpan(8), header);
+            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8), entryCount);
+            entries.AsSpan(0, entryCount * EntryBytes).CopyTo(record.AsSpan(16 + HeaderFields * 8));
+            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(body), Utility.HashBytes(record.AsSpan(0, body)));
+
+            redo.Position = 0;
+            if (KillAt is not null)
+            {
+                redo.Write(record, 0, record.Length / 2);   // a kill mid-write leaves a torn redo: its hash refuses it
+                redo.Flush(flushToDisk: true);
+                KillAt("redo-torn");
+                redo.Position = 0;
+            }
+            redo.Write(record);
+            redo.SetLength(record.Length);
+            redo.Flush(flushToDisk: true);
+            KillAt?.Invoke("redo-flushed");
+
+            Apply(record.AsSpan(16 + HeaderFields * 8, entryCount * EntryBytes), half: KillAt is not null);
+            KillAt?.Invoke("applied");
+            WriteSlots(header);
+        }
+
+        void Apply(ReadOnlySpan<byte> applied, bool half = false)
+        {
+            var count = applied.Length / EntryBytes;
+            for (var i = 0; i < count; i++)
+            {
+                var at = applied.Slice(i * EntryBytes, EntryBytes);
+                image.Position = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(at);
+                image.Write(at[8..]);
+                if (half && i == count / 2) { image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+            }
+            image.Flush(flushToDisk: true);
+        }
+
+        /// <summary>Applies the redo when it is whole and is the take after the image's: a kill came after it was flushed.</summary>
+        void ApplyRedoIfNext()
+        {
+            if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return;
+            var record = new byte[redo.Length];
+            redo.Position = 0;
+            redo.ReadExactly(record);
+            var body = record.Length - 8;
+            if (BinaryPrimitives.ReadUInt64LittleEndian(record) != RedoMagic) return;
+            if (BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(body)) != Utility.HashBytes(record.AsSpan(0, body))) return;   // torn
+            var header = ReadHeaderFields(record.AsSpan(8));
+            if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets) return;   // already applied, or of another table
+            var count = BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8));
+            if (16 + HeaderFields * 8 + count * EntryBytes != body) return;
+            Apply(record.AsSpan(16 + HeaderFields * 8, (int)count * EntryBytes));
+            WriteSlots(header);
+            (current, lastTake) = (header, header.Take);
+        }
+
+        IndexImageHeader? ReadHeader()
+        {
+            if (image.Length < HeaderBytes) return null;
+            var slots = new byte[2 * SlotBytes];
+            image.Position = 0;
+            image.ReadExactly(slots);
+            IndexImageHeader? best = null;
+            for (var s = 0; s < 2; s++)
+            {
+                var slot = slots.AsSpan(s * SlotBytes, SlotBytes);
+                var body = 8 + HeaderFields * 8;
+                if (BinaryPrimitives.ReadUInt64LittleEndian(slot) != HeaderMagic) continue;
+                if (BinaryPrimitives.ReadInt64LittleEndian(slot[body..]) != Utility.HashBytes(slot[..body])) continue;
+                var h = ReadHeaderFields(slot[8..]);
+                if (h.Take > 0 && (best is null || h.Take > best.Value.Take)) best = h;
+            }
+            return best;
+        }
+
+        /// <summary>Writes <paramref name="header"/> into the slot of its take's parity and flushes; null clears both slots.</summary>
+        void WriteSlots(IndexImageHeader? header)
+        {
+            var slot = new byte[SlotBytes];
+            if (header is not { } h)
+            {
+                image.Position = 0;
+                image.Write(slot);
+                image.Write(slot);
+                image.Flush(flushToDisk: true);
+                current = null;
+                return;
+            }
+            BinaryPrimitives.WriteUInt64LittleEndian(slot, HeaderMagic);
+            WriteHeaderFields(slot.AsSpan(8), h);
+            var body = 8 + HeaderFields * 8;
+            BinaryPrimitives.WriteInt64LittleEndian(slot.AsSpan(body), Utility.HashBytes(slot.AsSpan(0, body)));
+            image.Position = (h.Take & 1) * SlotBytes;
+            image.Write(slot);
+            if (image.Length < HeaderBytes) image.SetLength(HeaderBytes);
+            image.Flush(flushToDisk: true);
+        }
+
+        static void WriteHeaderFields(Span<byte> to, IndexImageHeader h)
+        {
+            Span<long> f = [h.Take, h.MainBuckets, (long)h.AlignedMainBytes, h.OverflowBuckets, h.StartAddress,
+                            h.Census.Clean ? 1 : 0, h.Census.Tentative, h.Census.Misaligned, h.Census.MaxAddress, h.FinalAddress, 0, 0];
+            MemoryMarshal.AsBytes(f).CopyTo(to);
+        }
+
+        static IndexImageHeader ReadHeaderFields(ReadOnlySpan<byte> from)
+        {
+            var f = MemoryMarshal.Cast<byte, long>(from[..(HeaderFields * 8)]);
+            return new(f[0], f[1], (ulong)f[2], f[3], f[4], new CleanIndexCheckpointCensus(f[5] != 0, f[6], f[7], f[8]), f[9]);
+        }
+
+        internal Microsoft.Win32.SafeHandles.SafeFileHandle Handle => image.SafeFileHandle;
+
+        /// <summary>Reads the overflow buckets <paramref name="header"/> names into <paramref name="into"/>; returns the bytes read.</summary>
+        internal long ReadOverflow(MallocFixedPageSize<HashBucket> into, IndexImageHeader header)
+            => into.RecoverFromFile(image.SafeFileHandle, HeaderBytes + (long)header.AlignedMainBytes, checked((int)header.OverflowBuckets));
+
+        /// <summary>Reads the bucket at <paramref name="offset"/> of the table the image holds.</summary>
+        public void ReadBucket(ulong offset, Span<long> words)
+        {
+            image.Position = HeaderBytes + (long)offset;
+            image.ReadExactly(MemoryMarshal.AsBytes(words[..Constants.kEntriesPerBucket]));
+        }
+
+        public void Dispose()
+        {
+            image.Dispose();
+            redo.Dispose();
+        }
+    }
+}

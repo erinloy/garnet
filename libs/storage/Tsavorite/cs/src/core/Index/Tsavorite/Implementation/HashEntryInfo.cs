@@ -32,6 +32,10 @@ namespace Tsavorite.core
 
         internal long bucketIndex;
 
+        /// <summary>The store's dirty-chain marks when it keeps an index image in place (TsavoriteBase.TracksDirtyChains), else null:
+        /// a write here marks <see cref="bucketIndex"/>'s chain. Set with <see cref="bucketIndex"/> by FindTag and FindOrCreateTag.</summary>
+        internal long[] dirtyChains;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal HashEntryInfo(long hash)
         {
@@ -91,6 +95,7 @@ namespace Tsavorite.core
 
             if (entry.word == Interlocked.CompareExchange(ref bucket->bucket_entries[slot], updatedEntry.word, entry.word))
             {
+                TsavoriteBase.MarkChainDirty(dirtyChains, bucketIndex);
                 entry.word = updatedEntry.word;
                 return true;
             }
@@ -102,6 +107,7 @@ namespace Tsavorite.core
         {
             if (entry.word != Interlocked.CompareExchange(ref bucket->bucket_entries[slot], kInvalidAddress, entry.word))
                 return false;
+            TsavoriteBase.MarkChainDirty(dirtyChains, bucketIndex);
 
             // We have successfully updated the actual bucket; set the local copy of the entry to match.
             entry.word = kInvalidAddress;

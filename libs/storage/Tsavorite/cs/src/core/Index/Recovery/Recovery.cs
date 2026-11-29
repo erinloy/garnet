@@ -479,17 +479,26 @@ namespace Tsavorite.core
             ResetRecoverySkippedKeys();
             LastRecoveryTrustedCleanMark = false;
             var phase = System.Diagnostics.Stopwatch.StartNew();
-            if (!GetInitialRecoveryAddress(recoveredICInfo, recoveredHLCInfo, out long recoverFromAddress))
+            var image = ImageThatPairs(recoveredICInfo, recoveredHLCInfo);
+            long recoverFromAddress = 0;
+            if (image is { } fromImage)
             {
-                await RecoverFuzzyIndexAsync(recoveredICInfo, cancellationToken).ConfigureAwait(false);
+                _ = GetInitialRecoveryAddress(default, recoveredHLCInfo, out _);   // the system state; the image names where replay starts
+                recoverFromAddress = fromImage.StartAddress;
+            }
+            if (image is not null || !GetInitialRecoveryAddress(recoveredICInfo, recoveredHLCInfo, out recoverFromAddress))
+            {
+                if (image is { } h) OpenTableFromImage(h);
+                else await RecoverFuzzyIndexAsync(recoveredICInfo, cancellationToken).ConfigureAwait(false);
+                var (cleanTake, cleanMax) = image is { } c ? (c.Census.Clean, c.Census.MaxAddress) : (recoveredICInfo.info.clean, recoveredICInfo.info.cleanMaxAddress);
                 if (LockIndexResidentAtRecovery)
                     _ = LockIndexResident();   // before the bucket pass: a trimmed table makes that pass a hard fault per page
                 var scrubClock = System.Diagnostics.Stopwatch.StartNew();
                 // A clean mark whose highest address is below the log's end proves the pass has nothing to clear; without one it runs.
-                LastRecoveryTrustedCleanMark = recoveredICInfo.info.clean && recoveredICInfo.info.cleanMaxAddress < untilAddress;
-                if (recoveredICInfo.info.clean && !LastRecoveryTrustedCleanMark)
+                LastRecoveryTrustedCleanMark = cleanTake && cleanMax < untilAddress;
+                if (cleanTake && !LastRecoveryTrustedCleanMark)
                     logger?.LogWarning("Index checkpoint {token} is clean but names address {max}, at or past the recovered log's end {final}: the scrub pass runs",
-                        recoveredICInfo.info.token, LogAddress.AddressString(recoveredICInfo.info.cleanMaxAddress), LogAddress.AddressString(untilAddress));
+                        image is null ? recoveredICInfo.info.token : (object)"image", LogAddress.AddressString(cleanMax), LogAddress.AddressString(untilAddress));
                 if (LastRecoveryTrustedCleanMark)
                     (recoveryMisalignedEntries, LastMisalignedEntries) = (0, []);
                 var scrubbed = LastRecoveryTrustedCleanMark ? 0 : ScrubEntriesAtOrBeyond(untilAddress);
@@ -1420,6 +1429,7 @@ namespace Tsavorite.core
                         // Update the hash table with this record
                         hei.entry.Set(pageStartLogicalAddress + recordOffset, hei.tag);
                         hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
+                        MarkChainDirty(hei.dirtyChains, hei.bucketIndex);
                     }
                     else
                     {
@@ -1430,6 +1440,7 @@ namespace Tsavorite.core
                         {
                             hei.entry.Set(info.PreviousAddress, hei.tag);
                             hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
+                            MarkChainDirty(hei.dirtyChains, hei.bucketIndex);
                         }
                     }
                 }

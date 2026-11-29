@@ -1,0 +1,175 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Threading;
+
+namespace Tsavorite.core
+{
+    /// <summary>Where <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.CopyDirtyChains"/> puts the buckets it copies: each at its offset in
+    /// the index checkpoint's file layout (a main bucket at its index times 64, an overflow bucket after the sector-aligned main table at its
+    /// logical address times 64), already fixed as a clean index checkpoint writes it.</summary>
+    internal unsafe interface IIndexImageSink
+    {
+        /// <summary>Called once before any bucket: <paramref name="whole"/> says every chain follows (the image is rewritten, not patched).</summary>
+        void Begin(bool whole, long mainBuckets, ulong alignedMainBytes);
+
+        void Bucket(ulong offset, HashBucket* bucket);
+    }
+
+    /// <summary>The census of one <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.CopyDirtyChains"/>: whether it copied every chain,
+    /// how many chains and buckets it copied, and the clean census of what it copied.</summary>
+    public readonly record struct DirtyChainsCopy(bool Whole, long Chains, long Buckets, CleanIndexCheckpointCensus Census);
+
+    public partial class TsavoriteBase
+    {
+        // rg 11-20 (plan:unit/a-cold-chunk-index-opens-without-reading-its-table): the mesh broker's chunk store read its whole 451 MB
+        // ht.dat at every open. An index image kept current in place is written by the chains that changed since it was last written, so
+        // every write to a bucket marks its CHAIN: one bit per main bucket stands for that bucket and every overflow bucket linked under it.
+        // Null when the store does not keep an image: a mark is then one null check.
+        internal long[] dirtyChains;
+
+        // The table the last copy was taken from. A copy over a different table (a grow, a halving or an overflow compaction swapped the
+        // version) copies every chain, so no mark has to survive the swap.
+        internal int imageVersion = -1;
+        internal long imageSize;
+        internal nint imageTable;
+
+        /// <summary>Whether bucket writes mark their chains for an index image kept in place. Arming it makes the next copy whole.</summary>
+        public bool TracksDirtyChains
+        {
+            get => Volatile.Read(ref dirtyChains) is not null;
+            set
+            {
+                if (!value) { Volatile.Write(ref dirtyChains, null); imageVersion = -1; return; }
+                if (dirtyChains is null) { imageVersion = -1; Volatile.Write(ref dirtyChains, NewDirtyChains()); }
+            }
+        }
+
+        internal long[] NewDirtyChains() => new long[(state[resizeInfo.version].size + 63) >> 6];
+
+        /// <summary>Marks the chain under main bucket <paramref name="bucketIndex"/> written: the next copy writes it.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void MarkChainDirty(long bucketIndex) => MarkChainDirty(dirtyChains, bucketIndex);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void MarkChainDirty(long[] dirty, long bucketIndex)
+        {
+            if (dirty is null) return;
+            var word = bucketIndex >> 6;
+            if ((ulong)word >= (ulong)dirty.Length) return;   // an index from a table since swapped: the copy after the swap is whole
+            var bit = 1L << (int)(bucketIndex & 63);
+            if ((Volatile.Read(ref dirty[word]) & bit) == 0)
+                _ = Interlocked.Or(ref dirty[word], bit);
+        }
+
+        /// <summary>The table changed shape: the next copy is whole.</summary>
+        internal void MarkImageWhole() => imageVersion = -1;
+    }
+
+    public partial class TsavoriteKV<TStoreFunctions, TAllocator> : TsavoriteBase
+        where TStoreFunctions : IStoreFunctions
+        where TAllocator : IAllocator<TStoreFunctions>
+    {
+        /// <summary>
+        /// Copies into <paramref name="sink"/> every chain written since the last copy (every chain the first time, after arming, or after
+        /// the table was swapped), each bucket fixed as a clean index checkpoint writes it. A mark is taken by exchanging its word with zero
+        /// before the chain is copied, so a write that marks after the exchange is copied by this copy or the next one, never lost; a copy
+        /// is as fuzzy as a full index checkpoint's and is paired with a log replay from before it the same way.
+        /// <para>Not to run beside an index checkpoint: both keep the clean census.</para>
+        /// </summary>
+        internal unsafe DirtyChainsCopy CopyDirtyChains(IIndexImageSink sink, int sectorSize)
+        {
+            var dirty = Volatile.Read(ref dirtyChains) ?? throw new InvalidOperationException("CopyDirtyChains needs TracksDirtyChains armed");
+            var protect = !epoch.ThisInstanceProtected();
+            if (protect) epoch.Resume();
+            try
+            {
+                var version = resizeInfo.version;
+                var table = state[version];
+                var whole = imageVersion != version || imageSize != table.size || imageTable != (nint)table.tableAligned;
+                if (whole && dirty.Length != (table.size + 63) >> 6)
+                    Volatile.Write(ref dirtyChains, dirty = NewDirtyChains());
+                var sector = (ulong)sectorSize;
+                var mainBytes = (ulong)(table.size * sizeof(HashBucket));
+                var alignedMainBytes = (mainBytes + (sector - 1)) & ~(sector - 1);
+                sink.Begin(whole, table.size, alignedMainBytes);
+                var fix = CheckpointFix(clean: true);
+                BeginCleanCheckpoint(armed: true);
+                long chains = 0, buckets = 0;
+                if (whole)
+                {
+                    for (var w = 0; w < dirty.Length; w++) _ = Interlocked.Exchange(ref dirty[w], 0);
+                    for (long j = 0; j < table.size; j++) { buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink); chains++; }
+                    (imageVersion, imageSize, imageTable) = (version, table.size, (nint)table.tableAligned);
+                }
+                else
+                {
+                    for (var w = 0; w < dirty.Length; w++)
+                    {
+                        if (Volatile.Read(ref dirty[w]) == 0) continue;
+                        var bits = Interlocked.Exchange(ref dirty[w], 0);
+                        while (bits != 0)
+                        {
+                            var j = ((long)w << 6) + BitOperations.TrailingZeroCount(bits);
+                            bits &= bits - 1;
+                            if (j >= table.size) continue;
+                            buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink);
+                            chains++;
+                        }
+                    }
+                }
+                return new(whole, chains, buckets, EndCleanCheckpoint());
+            }
+            finally
+            {
+                if (protect) epoch.Suspend();
+            }
+        }
+
+        /// <summary>Copies every chain into <paramref name="sink"/> as a whole take would, taking no mark and leaving the next take as it was:
+        /// what an image must equal, for a gate.</summary>
+        internal unsafe DirtyChainsCopy CopyWholeTable(IIndexImageSink sink, int sectorSize)
+        {
+            var protect = !epoch.ThisInstanceProtected();
+            if (protect) epoch.Resume();
+            try
+            {
+                var table = state[resizeInfo.version];
+                var sector = (ulong)sectorSize;
+                var alignedMainBytes = ((ulong)(table.size * sizeof(HashBucket)) + (sector - 1)) & ~(sector - 1);
+                sink.Begin(true, table.size, alignedMainBytes);
+                var fix = CheckpointFix(clean: true);
+                BeginCleanCheckpoint(armed: true);
+                long buckets = 0;
+                for (long j = 0; j < table.size; j++) buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink);
+                return new(true, table.size, buckets, EndCleanCheckpoint());
+            }
+            finally
+            {
+                if (protect) epoch.Suspend();
+            }
+        }
+
+        unsafe long CopyChain(HashBucket* table, long j, ulong alignedMainBytes, FixCheckpointBuckets fix, IIndexImageSink sink)
+        {
+            HashBucket copy = default;
+            var live = table + j;
+            var offset = (ulong)j * (ulong)sizeof(HashBucket);
+            long n = 0;
+            while (true)
+            {
+                copy = *live;
+                fix(&copy, live, 1);
+                sink.Bucket(offset, &copy);
+                n++;
+                var next = copy.bucket_entries[Constants.kOverflowBucketIndex] & (long)LogAddress.kAddressBitMask;   // the link this copy wrote
+                if (next == 0) return n;
+                live = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(next);
+                offset = alignedMainBytes + (ulong)next * (ulong)sizeof(HashBucket);
+            }
+        }
+    }
+}

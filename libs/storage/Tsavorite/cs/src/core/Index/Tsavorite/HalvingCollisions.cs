@@ -90,7 +90,11 @@ namespace Tsavorite.core
                         HashBucketEntry entry = default;
                         entry.word = b->bucket_entries[slot];
                         if (entry.word == word && entry.Tag == tag && !entry.Tentative)
-                            return Interlocked.CompareExchange(ref b->bucket_entries[slot], 0, word) == word;
+                        {
+                            if (Interlocked.CompareExchange(ref b->bucket_entries[slot], 0, word) != word) return false;
+                            MarkChainDirty(bucket);
+                            return true;
+                        }
                     }
                 return false;
             }

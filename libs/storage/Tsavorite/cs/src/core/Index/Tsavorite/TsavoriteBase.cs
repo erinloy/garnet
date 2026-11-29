@@ -245,6 +245,7 @@ namespace Tsavorite.core
             hei.slot = Constants.kInvalidEntrySlot;
             hei.entry = default;
             hei.bucketIndex = masked_entry_word;
+            hei.dirtyChains = dirtyChains;
 
             do
             {
@@ -282,6 +283,7 @@ namespace Tsavorite.core
             var version = resizeInfo.version;
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.bucketIndex = masked_entry_word;
+            hei.dirtyChains = dirtyChains;
 
             while (true)
             {
@@ -308,12 +310,14 @@ namespace Tsavorite.core
                     {
                         // We own the slot per CAS above, so it is OK to non-CAS the 0 back in
                         hei.bucket->bucket_entries[hei.slot] = 0;
+                        MarkChainDirty(hei.dirtyChains, masked_entry_word);
                         // TODO: Why not return orig_bucket and orig_slot if it's not Tentative?
                     }
                     else
                     {
                         hei.entry.Tentative = false;
                         *((long*)hei.bucket + hei.slot) = hei.entry.word;
+                        MarkChainDirty(hei.dirtyChains, masked_entry_word);
                         return;
                     }
                 }
@@ -353,6 +357,7 @@ namespace Tsavorite.core
                     {
                         if (hei.entry.word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
                         {
+                            MarkChainDirty(hei.dirtyChains, hei.bucketIndex);
                             if (hei.slot == Constants.kInvalidEntrySlot)
                             {
                                 // Record the free slot and continue to search for the key
@@ -397,6 +402,7 @@ namespace Tsavorite.core
                         }
 
                         // Install of new overflow bucket succeeded; the tag was not found, so return the first slot of the new bucket
+                        MarkChainDirty(hei.dirtyChains, hei.bucketIndex);
                         hei.bucket = physicalBucketAddress;
                         hei.slot = 0;
                         hei.entry = default;

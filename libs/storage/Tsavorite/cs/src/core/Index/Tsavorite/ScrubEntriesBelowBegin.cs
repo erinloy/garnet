@@ -49,7 +49,7 @@ namespace Tsavorite.core
                             if (entry.word == 0 || entry.IsReadCache || entry.Tentative || entry.Address == LogAddress.kTempInvalidAddress)
                                 continue;
                             if (entry.Address >= begin) { standing++; continue; }
-                            if (Interlocked.CompareExchange(ref b->bucket_entries[slot], 0, entry.word) == entry.word) cleared++;
+                            if (Interlocked.CompareExchange(ref b->bucket_entries[slot], 0, entry.word) == entry.word) { cleared++; MarkChainDirty(bucket); }
                             else lost++;
                         }
                         var overflow = b->bucket_entries[Constants.kOverflowBucketIndex] & LogAddress.kAddressBitMask;

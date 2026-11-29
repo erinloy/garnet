@@ -16,11 +16,15 @@ namespace Tsavorite.core
         public readonly nint AlignedPtr;
         public readonly long ReservedLength;
 
-        public DirectVmBlock(nint basePtr, nint alignedPtr, long reservedLength)
+        /// <summary>A copy-on-write view of a file (<see cref="DirectVirtualMemory.MapCopyOnWrite"/>): freed by unmapping, never by VirtualFree.</summary>
+        public readonly bool FileView;
+
+        public DirectVmBlock(nint basePtr, nint alignedPtr, long reservedLength, bool fileView = false)
         {
             BasePtr = basePtr;
             AlignedPtr = alignedPtr;
             ReservedLength = reservedLength;
+            FileView = fileView;
         }
 
         public bool IsEmpty => BasePtr == 0;
@@ -45,6 +49,18 @@ namespace Tsavorite.core
 
         [DllImport("libc", SetLastError = true)]
         static extern int madvise(nint addr, nuint length, int advice);
+
+        [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern nint CreateFileMappingW(nint hFile, nint attributes, uint protect, uint sizeHigh, uint sizeLow, string name);
+
+        [DllImport("kernel32", SetLastError = true)]
+        static extern nint MapViewOfFile(nint section, uint access, uint offsetHigh, uint offsetLow, nuint length);
+
+        [DllImport("kernel32", SetLastError = true)]
+        static extern bool UnmapViewOfFile(nint baseAddress);
+
+        [DllImport("kernel32", SetLastError = true)]
+        static extern bool CloseHandle(nint handle);
 
         [DllImport("kernel32", SetLastError = true)]
         static extern nint VirtualAlloc(nint lpAddress, nuint dwSize, uint flAllocationType, uint flProtect);
@@ -121,6 +137,40 @@ namespace Tsavorite.core
             return new DirectVmBlock(basePtr, aligned, reserve);
         }
 
+        const uint PAGE_WRITECOPY = 0x08, FILE_MAP_COPY = 0x0001;
+
+        /// <summary>
+        /// Maps the first <paramref name="length"/> bytes of the file behind <paramref name="file"/> copy-on-write: a page is read from the
+        /// file when first touched, and a write makes that page private, so the file is never changed through the view. The usable pointer is
+        /// the view's base plus <paramref name="alignedOffset"/>. The file must hold at least <paramref name="length"/> bytes.
+        /// </summary>
+        public static DirectVmBlock MapCopyOnWrite(Microsoft.Win32.SafeHandles.SafeFileHandle file, long length, long alignedOffset)
+        {
+            if (length <= 0 || alignedOffset < 0 || alignedOffset >= length)
+                throw new ArgumentOutOfRangeException(nameof(length));
+            nint basePtr;
+            if (OperatingSystem.IsWindows())
+            {
+                var section = CreateFileMappingW(file.DangerousGetHandle(), 0, PAGE_WRITECOPY, 0, 0, null);
+                if (section == 0)
+                    throw new OutOfMemoryException($"CreateFileMapping over the index image failed (error {Marshal.GetLastWin32Error()})");
+                basePtr = MapViewOfFile(section, FILE_MAP_COPY, 0, 0, (nuint)length);
+                var error = Marshal.GetLastWin32Error();
+                _ = CloseHandle(section);   // the view holds the section open
+                if (basePtr == 0)
+                    throw new OutOfMemoryException($"MapViewOfFile of {length} bytes of the index image failed (error {error})");
+            }
+            else
+            {
+                const int MAP_PRIVATE_FILE = 0x02;
+                basePtr = mmap(0, (nuint)length, PROT_READ_WRITE, MAP_PRIVATE_FILE, (int)file.DangerousGetHandle(), 0);
+                if (basePtr == MAP_FAILED || basePtr == 0)
+                    throw new OutOfMemoryException($"mmap of {length} bytes of the index image failed (errno {Marshal.GetLastWin32Error()})");
+            }
+            NativeMemoryTracker.Add(length);
+            return new DirectVmBlock(basePtr, basePtr + (nint)alignedOffset, length, fileView: true);
+        }
+
         /// <summary>Release a region returned by <see cref="Allocate"/>. No-op for the empty block.</summary>
         public static void Free(in DirectVmBlock block)
         {
@@ -130,7 +180,7 @@ namespace Tsavorite.core
             // before the OS call (or ignoring its result) would under-report resident native memory if the free
             // failed, corrupting the heap-size tracker; a failed free leaves the region mapped and still counted.
             bool freed = OperatingSystem.IsWindows()
-                ? VirtualFree(block.BasePtr, 0, MEM_RELEASE)
+                ? (block.FileView ? UnmapViewOfFile(block.BasePtr) : VirtualFree(block.BasePtr, 0, MEM_RELEASE))
                 : munmap(block.BasePtr, (nuint)block.ReservedLength) == 0;
             if (freed)
                 NativeMemoryTracker.Subtract(block.ReservedLength);

@@ -157,6 +157,11 @@ namespace Tsavorite.core
 
         internal int FreeListCount => freeList.Count;   // For test
 
+        long dirtyReuses;
+
+        /// <summary>Records handed out from the free list that still held bytes of their last use (each was cleared before it was returned).</summary>
+        public long DirtyReuses => Interlocked.Read(ref dirtyReuses);
+
         /// <summary>The first allocation a caller gets: the ones before it are the never-freed first block.</summary>
         internal long FirstAllocation => initialAllocation;
 
@@ -243,7 +248,17 @@ namespace Tsavorite.core
         private unsafe long InternalAllocate(int blockSize)
         {
             if (freeList.TryDequeue(out long result))
+            {
+                // A freed record is dead, but its bytes were left as they were (a trim frees every unreached bucket below its line, stale
+                // words and all): handed out as-is, a relinked overflow bucket resurrects them. Cleared here, and counted when it held any.
+                var at = new Span<byte>((void*)GetPhysicalAddress(result), RecordSize);
+                if (at.IndexOfAnyExcept((byte)0) >= 0)
+                {
+                    _ = Interlocked.Increment(ref dirtyReuses);
+                    at.Clear();
+                }
                 return result;
+            }
 
             // Determine insertion index.
             int index = Interlocked.Add(ref count, blockSize) - blockSize;
@@ -575,6 +590,23 @@ namespace Tsavorite.core
             BeginRecovery(device, offset, buckets, numBytes, out ulong numBytesRead, isAsync: true);
             await recoveryCountdown.WaitAsync(cancellationToken).ConfigureAwait(false);
             return numBytesRead;
+        }
+
+        /// <summary>Reads <paramref name="buckets"/> records laid out from <paramref name="offset"/> of <paramref name="file"/> (an index image),
+        /// as <see cref="RecoverAsync"/> reads them from an index checkpoint. Bytes past the file's end were never written and stay zero.</summary>
+        internal unsafe long RecoverFromFile(Microsoft.Win32.SafeHandles.SafeFileHandle file, long offset, int buckets)
+        {
+            while (count < buckets)
+                Allocate();
+            long total = (long)buckets * RecordSize, pageBytes = (long)PageSize * RecordSize, length = System.IO.RandomAccess.GetLength(file), read = 0;
+            for (long i = 0, at = 0; at < total; i++, at += pageBytes)
+            {
+                var n = Math.Min(Math.Min(pageBytes, total - at), length - (offset + at));
+                if (n <= 0) break;
+                if (pointers[i] == IntPtr.Zero) continue;   // a direct-VM level no allocation mapped
+                read += System.IO.RandomAccess.Read(file, new Span<byte>((void*)pointers[i], (int)n), offset + at);
+            }
+            return read;
         }
 
         // Implementation of asynchronous recovery
