@@ -73,6 +73,17 @@ namespace Tsavorite.core
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
     {
+        /// <summary>A checkpoint first brings the store's <see cref="TsavoriteBase.IndexImage"/> current, so the image ends at or below the
+        /// checkpoint's final address and a recovery from that checkpoint may open from it. Copies only the chains written since the last take.</summary>
+        /// <summary>What the last checkpoint's image take copied.</summary>
+        public DirtyChainsCopy LastIndexImageTake { get; private set; }
+
+        void TakeIndexImage()
+        {
+            if (IndexImage is not { } image) return;
+            lock (image) LastIndexImageTake = image.Take(this, Log.TailAddress, sectorSize);
+        }
+
         /// <summary>
         /// Copies into <paramref name="sink"/> every chain written since the last copy (every chain the first time, after arming, or after
         /// the table was swapped), each bucket fixed as a clean index checkpoint writes it. A mark is taken by exchanging its word with zero

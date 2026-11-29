@@ -331,6 +331,7 @@ namespace Tsavorite.core
         /// <summary>As the public form; also hands back the completion of the run it started (null when it started none).</summary>
         internal bool TryInitiateFullCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CheckpointType checkpointType, IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken)
         {
+            TakeIndexImage();
             IStateMachine stateMachine;
 
             if (checkpointType == CheckpointType.StreamingSnapshot)
@@ -426,6 +427,7 @@ namespace Tsavorite.core
         internal bool TryInitiateHybridLogCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CheckpointType checkpointType,
             IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken)
         {
+            TakeIndexImage();
             IStateMachine stateMachine;
 
             if (checkpointType == CheckpointType.StreamingSnapshot)
@@ -967,6 +969,7 @@ namespace Tsavorite.core
                 checkpointManager?.Dispose();
             RevivificationManager.Dispose();
             pauseRevivEvent?.Dispose();
+            IndexImage?.Dispose();   // the store owns the image it opens from and keeps current
 
             // Currently this doesn't do much, but for future safety make sure it's called after its contained objects are disposed.
             Free();

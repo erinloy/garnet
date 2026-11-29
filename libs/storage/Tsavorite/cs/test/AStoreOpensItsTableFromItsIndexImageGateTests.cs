@@ -116,6 +116,35 @@ namespace Tsavorite.test
         [Test]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
+        public async Task A_store_given_an_image_keeps_it_current_at_each_checkpoint_and_reopens_from_it()
+        {
+            var path = Path.Join(MethodTestDir, "kept.img");
+            using (var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false))
+            using (var store = Open(device))
+            {
+                store.TracksDirtyChains = true;
+                store.IndexImage = IndexImageFile.Open(path);   // the store owns it from here
+                Upsert(store, 0, Keys);
+                ClassicAssert.IsTrue((await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver)).success, "the first checkpoint completes");
+                var first = store.IndexImage.Current;
+                ClassicAssert.IsNotNull(first, "MUTANT: the checkpoint did not take the image");
+                Upsert(store, 0, Keys / 4);
+                Upsert(store, Keys, Keys / 4);
+                ClassicAssert.IsTrue((await store.TakeFullCheckpointAsync(CheckpointType.FoldOver)).success, "the second, full checkpoint completes");
+                ClassicAssert.Greater(store.IndexImage.Current.Value.Take, first.Value.Take, "the second checkpoint took the image again");
+            }
+            using var reopenedDevice = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false);
+            using var reopened = Open(reopenedDevice);
+            reopened.IndexImage = IndexImageFile.Open(path);
+            _ = await reopened.RecoverAsync();
+            ClassicAssert.IsTrue(reopened.LastRecoveryOpenedImage, $"the reopen read no image ({reopened.LastImageRefusal})");
+            for (var i = 0; i < Keys + Keys / 4; i += 37) ClassicAssert.IsTrue(Read(reopened, i), $"key {i} after a reopen from the kept image");
+            ClassicAssert.IsTrue(Read(reopened, Keys + Keys / 4 - 1), "the last key written before the second checkpoint");
+        }
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
         public async Task An_image_taken_past_the_log_checkpoint_is_refused_and_the_open_replays_the_log()
         {
             var path = await WrittenAsync(takeAfterCheckpoint: true);

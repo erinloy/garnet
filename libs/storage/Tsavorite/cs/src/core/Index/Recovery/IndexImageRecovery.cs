@@ -7,8 +7,8 @@ namespace Tsavorite.core
 {
     public partial class TsavoriteBase
     {
-        /// <summary>The index image a recovery opens its table from when the image pairs with the log checkpoint being recovered (and is no
-        /// older than the index checkpoint); null, or an image that does not pair, recovers from the index checkpoint as before.</summary>
+        /// <summary>The index image a recovery opens its table from when the image pairs with the log checkpoint being recovered, whatever the
+        /// index checkpoint; null, or an image that does not pair, recovers from the index checkpoint as before.</summary>
         public IndexImageFile IndexImage { get; set; }
 
         /// <summary>Whether the last recovery's table came from <see cref="IndexImage"/>, and if not, why not (null when no image was set).</summary>
@@ -29,7 +29,6 @@ namespace Tsavorite.core
             else if (h.FinalAddress <= 0) why = "the take names no final address (written before it was recorded)";
             else if (h.FinalAddress > log.info.finalLogicalAddress) why = $"the take ends at {h.FinalAddress}, past the log checkpoint's final {log.info.finalLogicalAddress}";
             else if (h.StartAddress < log.info.beginAddress) why = $"the take replays from {h.StartAddress}, below the log's begin {log.info.beginAddress}";
-            else if (!index.IsDefault && h.StartAddress < index.info.startLogicalAddress) why = "the index checkpoint is newer than the take";
             else if (h.MainBuckets <= 0 || (h.MainBuckets & (h.MainBuckets - 1)) != 0) why = $"the take's table of {h.MainBuckets} buckets is not a power of two";
             else return h;
             LastImageRefusal = why;
