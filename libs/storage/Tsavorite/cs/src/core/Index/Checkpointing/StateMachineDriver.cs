@@ -169,13 +169,16 @@ namespace Tsavorite.core
         /// <see cref="stateMachineCompleted"/> when it ends, so the driver, asked after a run that failed fast, answers that
         /// nothing is running. The caller that started the run keeps this and is told how it ended whenever it asks.
         /// </summary>
-        internal bool Register(IStateMachine stateMachine, out TaskCompletionSource<bool> completion, CancellationToken token = default)
+        internal bool Register(IStateMachine stateMachine, out TaskCompletionSource<bool> completion, CancellationToken token = default, Action whileClaimed = null)
         {
             completion = null;
             if (Interlocked.CompareExchange(ref this.stateMachine, stateMachine, null) != null)
             {
                 return false;
             }
+            // run before the machine starts and while no other can register: a resize that frees the table or the overflow allocator cannot run beside it
+            try { whileClaimed?.Invoke(); }
+            catch { Volatile.Write(ref this.stateMachine, null); throw; }
             stateMachineCompleted = completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ = Task.Run(async () => await RunStateMachine(token).ConfigureAwait(false));
             return true;

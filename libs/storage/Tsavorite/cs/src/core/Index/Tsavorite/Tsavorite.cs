@@ -331,7 +331,6 @@ namespace Tsavorite.core
         /// <summary>As the public form; also hands back the completion of the run it started (null when it started none).</summary>
         internal bool TryInitiateFullCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CheckpointType checkpointType, IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken)
         {
-            TakeIndexImage();
             IStateMachine stateMachine;
 
             if (checkpointType == CheckpointType.StreamingSnapshot)
@@ -345,7 +344,7 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.Full(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, TakeIndexImage);
         }
 
         /// <summary>
@@ -427,7 +426,6 @@ namespace Tsavorite.core
         internal bool TryInitiateHybridLogCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CheckpointType checkpointType,
             IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken)
         {
-            TakeIndexImage();
             IStateMachine stateMachine;
 
             if (checkpointType == CheckpointType.StreamingSnapshot)
@@ -441,7 +439,7 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.HybridLogOnly(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, TakeIndexImage);
         }
 
         /// <summary>

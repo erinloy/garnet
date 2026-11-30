@@ -1,0 +1,73 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System.IO;
+using System.Threading;
+using Garnet.test;
+using NUnit.Framework;
+using NUnit.Framework.Legacy;
+using Tsavorite.core;
+using static Tsavorite.test.TestUtils;
+
+namespace Tsavorite.test
+{
+    using StructAllocator = SpanByteAllocator<StoreFunctions<KeyStruct.Comparer, SpanByteRecordTriggers>>;
+    using StructStoreFunctions = StoreFunctions<KeyStruct.Comparer, SpanByteRecordTriggers>;
+
+    /// <summary>
+    /// AN INDEX IMAGE IS TAKEN ONLY INSIDE ITS CHECKPOINT'S CLAIM (ziltch 11-30, echo #144318: a cell died with an AccessViolation in
+    /// IndexImageFile.Take). The take walks the table and the overflow allocator; an overflow compaction, pack or halving frees them, and those
+    /// run as state machines on the same driver. The take ran BEFORE the checkpoint registered, so it could run beside one. Now it runs only
+    /// once the checkpoint holds the driver's slot: while another machine holds it, the checkpoint is refused and no take runs.
+    /// </summary>
+    [TestFixture]
+    internal class AnIndexImageIsTakenOnlyInsideItsCheckpointsClaimGateTests : TestBase
+    {
+        /// <summary>A machine that holds the driver at its first transition until released.</summary>
+        private sealed class Holder : IStateMachine
+        {
+            public readonly ManualResetEventSlim Entered = new(), Release = new();
+            private int _steps;
+            public SystemState NextState(SystemState current) => Interlocked.Increment(ref _steps) == 1
+                ? SystemState.Make(Phase.PREPARE, current.Version) : SystemState.Make(Phase.REST, current.Version);
+            public void GlobalBeforeEnteringState(SystemState next, StateMachineDriver driver)
+            {
+                if (next.Phase != Phase.PREPARE) return;
+                Entered.Set();
+                Release.Wait();
+            }
+            public void GlobalAfterEnteringState(SystemState next, StateMachineDriver driver) { }
+        }
+
+        [Test]
+        public void A_checkpoint_refused_while_another_machine_runs_takes_no_image()
+        {
+
+            DeleteDirectory(MethodTestDir, wait: true);
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = 1L << 12, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 16, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImage = IndexImageFile.Open(Path.Join(MethodTestDir, "index.img"));
+
+            var holder = new Holder();
+            ClassicAssert.IsTrue(store.stateMachineDriver.Register(holder), "premise: the holder takes the driver");
+            ClassicAssert.IsTrue(holder.Entered.Wait(10_000), "premise: the holder is running");
+            try
+            {
+                ClassicAssert.IsFalse(store.TryInitiateHybridLogCheckpoint(out _, CheckpointType.FoldOver), "premise: the driver is held");
+                ClassicAssert.IsFalse(store.TryInitiateFullCheckpoint(out _, CheckpointType.FoldOver), "premise: the driver is held");
+                ClassicAssert.AreEqual(default(DirtyChainsCopy), store.LastIndexImageTake,
+                    "MUTANT (the take before the register): a checkpoint the driver refused walked the table beside the machine that holds it");
+            }
+            finally { holder.Release.Set(); }
+            store.stateMachineDriver.CompleteAsync().Wait();
+
+            var (taken, _) = store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).GetAwaiter().GetResult();
+            ClassicAssert.IsTrue(taken, "CONTROL: with the driver free the checkpoint registers");
+            ClassicAssert.AreNotEqual(default(DirtyChainsCopy), store.LastIndexImageTake, "CONTROL: a registered checkpoint takes its image");
+        }
+    }
+}
