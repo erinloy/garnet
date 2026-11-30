@@ -112,7 +112,13 @@ namespace Tsavorite.core
                 var table = state[version];
                 var whole = imageVersion != version || imageSize != table.size || imageTable != (nint)table.tableAligned;
                 if (whole && dirty.Length != (table.size + 63) >> 6)
+                {
+                    // a writer that read the old array before this swap marks into it: wait out every such op, so its write lands before the copy reads its chain
                     Volatile.Write(ref dirtyChains, dirty = NewDirtyChains());
+                    var drained = 0;
+                    epoch.BumpCurrentEpoch(() => Volatile.Write(ref drained, 1));
+                    while (Volatile.Read(ref drained) == 0) { epoch.ProtectAndDrain(); Thread.Yield(); }
+                }
                 var sector = (ulong)sectorSize;
                 var mainBytes = (ulong)(table.size * sizeof(HashBucket));
                 var alignedMainBytes = (mainBytes + (sector - 1)) & ~(sector - 1);

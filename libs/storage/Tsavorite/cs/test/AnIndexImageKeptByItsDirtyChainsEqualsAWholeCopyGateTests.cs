@@ -62,7 +62,7 @@ namespace Tsavorite.test
         }
 
         /// <summary>The chains of <paramref name="kept"/> that differ from <paramref name="whole"/>, walked from each main bucket.</summary>
-        private static List<string> Differences(Image kept, Image whole)
+        internal static List<string> Differences(Image kept, Image whole)
         {
             var differ = new List<string>();
             ClassicAssert.AreEqual(whole.MainBuckets, kept.MainBuckets, "the kept image is of another table");
