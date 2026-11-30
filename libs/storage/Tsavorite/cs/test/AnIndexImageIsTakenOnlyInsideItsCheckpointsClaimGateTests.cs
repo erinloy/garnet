@@ -69,5 +69,35 @@ namespace Tsavorite.test
             ClassicAssert.IsTrue(taken, "CONTROL: with the driver free the checkpoint registers");
             ClassicAssert.AreNotEqual(default(DirtyChainsCopy), store.LastIndexImageTake, "CONTROL: a registered checkpoint takes its image");
         }
+    
+        /// <summary>A stop's checkpoint is on a deadline: a whole take (the first after an open from the index, or after a swap) is left to
+        /// the next checkpoint, and a take of only the dirty chains is not deferred (echo #144441: a 2^20 stop took 25.2 s against 15 s).</summary>
+        [Test]
+        public void A_deadline_defers_a_whole_take_and_not_a_dirty_one()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = 1L << 12, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 16, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImage = IndexImageFile.Open(Path.Join(MethodTestDir, "index.img"));
+
+            store.IndexImageDefersWholeTake = true;
+            ClassicAssert.IsTrue(store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).GetAwaiter().GetResult().success, "premise: the checkpoint lands");
+            ClassicAssert.AreEqual(default(DirtyChainsCopy), store.LastIndexImageTake, "THE MEASURE: a deadline's checkpoint took the whole table");
+            ClassicAssert.AreEqual(1, store.IndexImageWholeTakesDeferred, "the deferral is counted");
+            ClassicAssert.IsNull(store.IndexImage.Current, "the image holds no take, so a recovery reads the index");
+
+            store.IndexImageDefersWholeTake = false;
+            ClassicAssert.IsTrue(store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).GetAwaiter().GetResult().success);
+            ClassicAssert.IsTrue(store.LastIndexImageTake.Whole, "CONTROL: with no deadline the first take is whole");
+
+            store.IndexImageDefersWholeTake = true;
+            ClassicAssert.IsTrue(store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).GetAwaiter().GetResult().success);
+            ClassicAssert.IsFalse(store.LastIndexImageTake.Whole, "a dirty take still runs under a deadline");
+            ClassicAssert.AreEqual(1, store.IndexImageWholeTakesDeferred, "only the whole take was deferred");
+        }
     }
 }

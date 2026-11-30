@@ -78,9 +78,19 @@ namespace Tsavorite.core
         /// <summary>What the last checkpoint's image take copied.</summary>
         public DirtyChainsCopy LastIndexImageTake { get; private set; }
 
+        /// <summary>Set by a caller whose checkpoint is on a deadline (a stop): a take that would copy the whole table is left to the next
+        /// checkpoint. The image keeps its older take, which pairs with a later checkpoint and replays further, or none, and recovery reads the index.</summary>
+        public bool IndexImageDefersWholeTake { get; set; }
+
+        /// <summary>How many whole takes a deadline deferred.</summary>
+        public long IndexImageWholeTakesDeferred { get; private set; }
+
+        unsafe bool IndexImageTakeIsWhole() { var v = resizeInfo.version; var t = state[v]; return imageVersion != v || imageSize != t.size || imageTable != (nint)t.tableAligned; }
+
         void TakeIndexImage()
         {
             if (IndexImage is not { } image) return;
+            if (IndexImageDefersWholeTake && IndexImageTakeIsWhole()) { IndexImageWholeTakesDeferred++; return; }
             lock (image) LastIndexImageTake = image.Take(this, Log.TailAddress, sectorSize);
         }
 
