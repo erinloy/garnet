@@ -42,6 +42,30 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>F2's one-scan pass (frontier 12-02): the record at <paramref name="recordAddress"/>, as bytes a scan handed out, carried to the tail
+        /// only if it is still its key's newest: lookup compaction's own test (no newer record above it, and an untagged key is not carried).</summary>
+        internal Status CarryIfNewestBytes<TKey, TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
+                TKey key, ReadOnlySpan<byte> value, bool tombstone, long recordAddress)
+            where TKey : IKey
+#if NET9_0_OR_GREATER
+                , allows ref struct
+#endif
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            var buffer = ConditionalInsertImage(key, value, tombstone, recordAddress, out _);
+            try
+            {
+                var image = new LogRecord((long)buffer.GetValidPointer());
+                var source = new TransientSourceLogRecord(DiskLogRecord.CreateFromTransientLogRecord(in image));
+                return CompactionConditionalCopyToTail<TInput, TOutput, TContext, TSessionFunctionsWrapper, TransientSourceLogRecord>(
+                        sessionFunctions, in source, currentAddress: recordAddress, minAddress: recordAddress + 1, createTag: false);
+            }
+            finally
+            {
+                buffer.Return();
+            }
+        }
+
         // The record image both conditional inserts copy from: a SOURCE, all inline whatever this store's allocator; the copy sizes its destination again.
         private SectorAlignedMemory ConditionalInsertImage<TKey>(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, out RecordSizeInfo sizeInfo)
             where TKey : IKey

@@ -617,6 +617,24 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>F2's one-scan pass: <see cref="CarryIfNewest"/> from the bytes a scan handed out for the record at <paramref name="recordAddress"/>
+        /// (<paramref name="value"/> ignored for a tombstone). Not under this store's epoch; may go pending like any compaction carry.</summary>
+        public Status CarryIfNewest(TKey key, ReadOnlySpan<byte> value, bool tombstone, long recordAddress)
+        {
+            if (store.epoch.ThisInstanceProtected())
+                return store.RefuseConditionalInsertUnderEpoch();
+            UnsafeResumeThread();
+            try
+            {
+                return store.CarryIfNewestBytes<TKey, TInput, TOutput, TContext, SessionFunctionsWrapper<TKey, TInput, TOutput, TContext, TFunctions,
+                        BasicSessionLocker<TStoreFunctions, TAllocator>, TStoreFunctions, TAllocator>>(sessionFunctions, key, value, tombstone, recordAddress);
+            }
+            finally
+            {
+                UnsafeSuspendThread();
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private Status ConditionalInsertBytes(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, bool givesUpWhenTailBusy = false, long uncutSince = 0)
         {

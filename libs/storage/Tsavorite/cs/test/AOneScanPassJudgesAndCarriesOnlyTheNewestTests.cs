@@ -159,6 +159,40 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual((true, 99L), Read(neighbour));
         }
 
+        // The pass's bytes form: the scan handed the record out as bytes, and the carry runs after the scan let go of the epoch.
+        private bool CarriedFromBytes(KeyStruct key, long address, long v)
+        {
+            var value = new ValueStruct { vfield1 = v, vfield2 = -v };
+            var tail = store.Log.TailAddress;
+            var status = bContext.CarryIfNewest(key, MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1)), tombstone: false, address);
+            if (status.IsPending) _ = bContext.CompletePending(wait: true);
+            return store.Log.TailAddress > tail;
+        }
+
+        [Test]
+        [Category("TsavoriteKV"), Category("Compaction")]
+        public void From_bytes_only_the_newest_tagged_record_is_carried()
+        {
+            var newest = Key(6);
+            var at = Write(newest, 61);
+            ClassicAssert.IsTrue(CarriedFromBytes(newest, at, 61), "the newest record is carried");
+            ClassicAssert.AreEqual((true, 61L), Read(newest));
+
+            var superseded = Key(7);
+            var old = Write(superseded, 71);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            ClassicAssert.AreNotEqual(old, Write(superseded, 72), "CONTROL: the rewrite appended a record of its own");
+            ClassicAssert.IsFalse(CarriedFromBytes(superseded, old, 71), "an older record is not carried over its key's newer one");
+            ClassicAssert.AreEqual((true, 72L), Read(superseded));
+
+            var untagged = Key(8);
+            var gone = Write(untagged, 81);
+            HashEntryInfo hei = new(store.storeFunctions.GetKeyHashCode64(untagged));
+            ClassicAssert.IsTrue(store.FindTag(ref hei) && hei.TryElide(), "CONTROL: the tag is removed");
+            ClassicAssert.IsFalse(CarriedFromBytes(untagged, gone, 81), "an untagged key is not re-tagged by a carry");
+            ClassicAssert.IsFalse(Read(untagged).Found);
+        }
+
         [Test]
         [Category("TsavoriteKV"), Category("Compaction")]
         public void A_walk_that_would_leave_memory_is_judged_unsure_and_reads_nothing()
