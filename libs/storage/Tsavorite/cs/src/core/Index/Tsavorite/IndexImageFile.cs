@@ -107,7 +107,7 @@ namespace Tsavorite.core
         {
             if (whole)
             {
-                image.Position = HeaderBytes + (long)offset;
+                SeekImage(HeaderBytes + (long)offset);
                 image.Write(new ReadOnlySpan<byte>(bucket, BucketBytes));
                 return;
             }
@@ -157,15 +157,23 @@ namespace Tsavorite.core
         void Apply(ReadOnlySpan<byte> applied, bool half = false)
         {
             var count = applied.Length / EntryBytes;
+            // in offset order, so adjacent buckets fill one buffered write instead of one write each
+            var order = new (ulong Offset, int At)[count];
+            for (var i = 0; i < count; i++) order[i] = (BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)), i);
+            Array.Sort(order);
             for (var i = 0; i < count; i++)
             {
-                var at = applied.Slice(i * EntryBytes, EntryBytes);
-                image.Position = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(at);
+                var at = applied.Slice(order[i].At * EntryBytes, EntryBytes);
+                SeekImage(HeaderBytes + (long)order[i].Offset);
                 image.Write(at[8..]);
                 if (half && i == count / 2) { image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
             }
             image.Flush(flushToDisk: true);
         }
+
+        // A FileStream seek flushes its write buffer even to the position it is at: one 64 B bucket a WriteFile (router 12-02: 25-62k
+        // write ops/s at 150-300 B). Only a real move seeks.
+        void SeekImage(long to) { if (image.Position != to) image.Position = to; }
 
         /// <summary>Applies the redo when it is whole and is the take after the image's: a kill came after it was flushed.</summary>
         void ApplyRedoIfNext()
