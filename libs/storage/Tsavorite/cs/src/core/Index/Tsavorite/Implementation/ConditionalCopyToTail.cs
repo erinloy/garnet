@@ -210,6 +210,32 @@ namespace Tsavorite.core
             return HandleOperationStatus(sessionFunctions.Ctx, ref operationState, status, out _);
         }
 
+        /// <summary>F2's one-scan pass (frontier 12-02): the walk <see cref="CompactionConditionalCopyToTail"/> makes, answering what it found and copying
+        /// nothing. Newest: no record of this key above <paramref name="currentAddress"/> in memory. Superseded: one is. Untagged: the key has no index
+        /// entry, so no read reaches the record. Unsure: the walk left memory; it reads nothing, and its caller treats the record as newest.</summary>
+        internal NewestVerdict JudgeNewest<TInput, TOutput, TContext, TSessionFunctionsWrapper, TSourceLogRecord>(
+                TSessionFunctionsWrapper sessionFunctions, in TSourceLogRecord srcLogRecord, long currentAddress, long untilAddress)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+            where TSourceLogRecord : ISourceLogRecord
+        {
+            OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(storeFunctions.GetKeyHashCode64(srcLogRecord));
+            OperationStatus status;
+            bool needIO;
+            do
+            {
+                if (TryFindRecordInMainLogForConditionalOperation<TSourceLogRecord, TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, srcLogRecord, ref stackCtx, currentAddress, untilAddress, long.MaxValue, out status, out needIO))
+                    return NewestVerdict.Superseded;
+            }
+            while (sessionFunctions.Store.HandleImmediateNonPendingRetryStatus<TInput, TOutput, TContext, TSessionFunctionsWrapper>(status, sessionFunctions));
+            if (status == OperationStatus.NOTFOUND) return NewestVerdict.Untagged;
+            if (needIO) { _ = Interlocked.Increment(ref judgedUnsure); return NewestVerdict.Unsure; }
+            return NewestVerdict.Newest;
+        }
+
+        long judgedUnsure;
+        /// <summary>Records <see cref="JudgeNewest"/> answered Unsure, life to date: each a walk that would have left memory (a read it did not make).</summary>
+        public long JudgedUnsure => Interlocked.Read(ref judgedUnsure);
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal OperationStatus PrepareIOForConditionalOperation<TInput, TOutput, TContext, TSessionFunctionsWrapper, TSourceLogRecord>(
                                         TSessionFunctionsWrapper sessionFunctions,

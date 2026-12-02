@@ -504,6 +504,26 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>F2's one-scan pass: carry <paramref name="srcLogRecord"/> (a scan iterator's record at <paramref name="currentAddress"/>) to the tail only if
+        /// no newer record of its key exists; an untagged key is not carried (unreachable, as compaction drops it). Lookup compaction's own call.</summary>
+        public Status CarryIfNewest<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long currentAddress, long untilAddress)
+            where TSourceLogRecord : ISourceLogRecord
+            => CompactionCopyToTail(in srcLogRecord, currentAddress, untilAddress, createTag: false);
+
+        /// <summary>F2's one-scan pass: the same walk as <see cref="CarryIfNewest"/> (records at or above <paramref name="untilAddress"/>, the scan's NextAddress),
+        /// copying nothing and never going to the device.</summary>
+        public NewestVerdict JudgeNewest<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long currentAddress, long untilAddress)
+            where TSourceLogRecord : ISourceLogRecord
+        {
+            UnsafeResumeThread();
+            try
+            {
+                return store.JudgeNewest<TInput, TOutput, TContext, SessionFunctionsWrapper<TKey, TInput, TOutput, TContext, TFunctions,
+                        BasicSessionLocker<TStoreFunctions, TAllocator>, TStoreFunctions, TAllocator>, TSourceLogRecord>(sessionFunctions, in srcLogRecord, currentAddress, untilAddress);
+            }
+            finally { UnsafeSuspendThread(); }
+        }
+
         /// <summary>
         /// F2's cold-to-hot copy: append <paramref name="srcLogRecord"/> at the tail only if this log holds no record for its key above
         /// <paramref name="expectedAddress"/> - the address the key's chain started at when the caller decided to read elsewhere
