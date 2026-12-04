@@ -561,6 +561,10 @@ namespace Tsavorite.core
         public Status ConditionalInsertUncut(TKey key, ReadOnlySpan<byte> value, long sinceAddress, long uncutSince)
             => ConditionalInsertBytes(key, value, tombstone: false, sinceAddress, uncutSince: uncutSince);
 
+        /// <summary><see cref="ConditionalInsertUncut(TKey, ReadOnlySpan{byte}, long, long)"/> whose record carries <paramref name="etag"/>.</summary>
+        public Status ConditionalInsertUncut(TKey key, ReadOnlySpan<byte> value, long sinceAddress, long uncutSince, long etag)
+            => ConditionalInsertBytes(key, value, tombstone: false, sinceAddress, uncutSince: uncutSince, etag: etag);
+
         /// <summary>The same test as <see cref="ConditionalInsert(TKey, ReadOnlySpan{byte}, long)"/>, appending a tombstone for the key.</summary>
         public Status ConditionalInsertTombstone(TKey key, long sinceAddress)
             => ConditionalInsertBytes(key, default, tombstone: true, sinceAddress);
@@ -636,7 +640,7 @@ namespace Tsavorite.core
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private Status ConditionalInsertBytes(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, bool givesUpWhenTailBusy = false, long uncutSince = 0)
+        private Status ConditionalInsertBytes(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, bool givesUpWhenTailBusy = false, long uncutSince = 0, long etag = LogRecord.NoETag)
         {
             // The same refusal as the read-cache insert above: under this store's epoch the Resume would nest (mesh 11-12 wedge).
             if (store.epoch.ThisInstanceProtected())
@@ -645,7 +649,7 @@ namespace Tsavorite.core
             try
             {
                 return store.ConditionalInsertBytes<TKey, TInput, TOutput, TContext, SessionFunctionsWrapper<TKey, TInput, TOutput, TContext, TFunctions,
-                        BasicSessionLocker<TStoreFunctions, TAllocator>, TStoreFunctions, TAllocator>>(sessionFunctions, key, value, tombstone, sinceAddress, givesUpWhenTailBusy, uncutSince);
+                        BasicSessionLocker<TStoreFunctions, TAllocator>, TStoreFunctions, TAllocator>>(sessionFunctions, key, value, tombstone, sinceAddress, givesUpWhenTailBusy, uncutSince, etag);
             }
             finally
             {

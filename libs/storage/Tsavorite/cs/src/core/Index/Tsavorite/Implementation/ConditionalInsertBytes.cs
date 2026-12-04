@@ -18,14 +18,14 @@ namespace Tsavorite.core
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Status ConditionalInsertBytes<TKey, TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
-                TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, bool givesUpWhenTailBusy = false, long uncutSince = 0)
+                TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, bool givesUpWhenTailBusy = false, long uncutSince = 0, long etag = LogRecord.NoETag)
             where TKey : IKey
 #if NET9_0_OR_GREATER
                 , allows ref struct
 #endif
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            var buffer = ConditionalInsertImage(key, value, tombstone, sinceAddress, out _);
+            var buffer = ConditionalInsertImage(key, value, tombstone, sinceAddress, out _, etag);
             try
             {
                 var image = new LogRecord((long)buffer.GetValidPointer());
@@ -67,7 +67,7 @@ namespace Tsavorite.core
         }
 
         // The record image both conditional inserts copy from: a SOURCE, all inline whatever this store's allocator; the copy sizes its destination again.
-        private SectorAlignedMemory ConditionalInsertImage<TKey>(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, out RecordSizeInfo sizeInfo)
+        private SectorAlignedMemory ConditionalInsertImage<TKey>(TKey key, ReadOnlySpan<byte> value, bool tombstone, long sinceAddress, out RecordSizeInfo sizeInfo, long etag = LogRecord.NoETag)
             where TKey : IKey
 #if NET9_0_OR_GREATER
                 , allows ref struct
@@ -83,7 +83,7 @@ namespace Tsavorite.core
 
             sizeInfo = new RecordSizeInfo
             {
-                FieldInfo = new() { KeySize = keyLength, ValueSize = value.Length, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in key) }
+                FieldInfo = new() { KeySize = keyLength, ValueSize = value.Length, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in key), HasETag = etag != LogRecord.NoETag }
             };
             sizeInfo.SetKeyIsInline();
             sizeInfo.MaxInlineValueSize = int.MaxValue;
@@ -94,7 +94,8 @@ namespace Tsavorite.core
             var image = new LogRecord((long)buffer.GetValidPointer());
             image.InfoRef = RecordInfo.InitialValid;
             image.InitializeRecord(key, in sizeInfo);
-            if (!image.TrySetValueSpanAndPrepareOptionals(value, in sizeInfo))
+            // The caller's stamp rides the image, so the copy at the tail carries it (a writer's result landed over a cold answer is a write).
+            if (!image.TrySetValueSpanAndPrepareOptionals(value, in sizeInfo) || (etag != LogRecord.NoETag && !image.TrySetETag(etag)))
             {
                 buffer.Return();
                 throw new TsavoriteException("ConditionalInsert: the record image did not take its value");
