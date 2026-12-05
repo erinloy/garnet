@@ -2414,9 +2414,10 @@ namespace Tsavorite.core
         /// <returns></returns>
         public TsavoriteLogScanIterator Scan(long beginAddress, long endAddress, bool recover = true, DiskScanBufferingMode scanBufferingMode = DiskScanBufferingMode.DoublePageBuffering, bool scanUncommitted = false, ILogger logger = null)
         {
+            // A read-only log keeps the caller's buffering: every frame load is bounded by CommittedUntilAddress and a partly
+            // loaded page reloads as it grows, so read-ahead is safe; forcing one page made a blob-backed reader one round trip a page.
             if (readOnlyMode)
             {
-                scanBufferingMode = DiskScanBufferingMode.SinglePageBuffering;
                 if (scanUncommitted)
                     throw new TsavoriteException("Cannot use scanUncommitted with read-only TsavoriteLog");
             }
