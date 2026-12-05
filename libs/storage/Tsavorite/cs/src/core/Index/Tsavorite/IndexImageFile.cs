@@ -127,47 +127,72 @@ namespace Tsavorite.core
 
         void WritePartial(IndexImageHeader header)
         {
-            // the redo: magic, header, count, entries, hash of all that came before it
-            var body = 8 + HeaderFields * 8 + 8 + entryCount * EntryBytes;
-            var record = new byte[body + 8];
-            BinaryPrimitives.WriteUInt64LittleEndian(record, RedoMagic);
-            WriteHeaderFields(record.AsSpan(8), header);
-            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8), entryCount);
-            entries.AsSpan(0, entryCount * EntryBytes).CopyTo(record.AsSpan(16 + HeaderFields * 8));
-            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(body), Utility.HashBytes(record.AsSpan(0, body)));
+            // the redo: magic, header, count, entries, hash of all that came before it. Written from the entries in place: a record copy of
+            // them was a large-object array every checkpoint (mesh broker 12-05: 310 MB in 20 s)
+            const int Prefix = 16 + HeaderFields * 8;
+            var entriesSpan = entries.AsSpan(0, entryCount * EntryBytes);
+            Span<byte> prefix = stackalloc byte[Prefix];
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, RedoMagic);
+            WriteHeaderFields(prefix[8..], header);
+            BinaryPrimitives.WriteInt64LittleEndian(prefix[(8 + HeaderFields * 8)..], entryCount);
+            Span<byte> hash = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(hash, HashOfTwo(prefix, entriesSpan));
 
             redo.Position = 0;
             if (KillAt is not null)
             {
-                redo.Write(record, 0, record.Length / 2);   // a kill mid-write leaves a torn redo: its hash refuses it
+                redo.Write(prefix);
+                redo.Write(entriesSpan[..(entriesSpan.Length / 2)]);   // a kill mid-write leaves a torn redo: its hash refuses it
                 redo.Flush(flushToDisk: true);
                 KillAt("redo-torn");
                 redo.Position = 0;
             }
-            redo.Write(record);
-            redo.SetLength(record.Length);
+            redo.Write(prefix);
+            redo.Write(entriesSpan);
+            redo.Write(hash);
+            redo.SetLength(Prefix + entriesSpan.Length + 8);
             redo.Flush(flushToDisk: true);
             KillAt?.Invoke("redo-flushed");
 
-            Apply(record.AsSpan(16 + HeaderFields * 8, entryCount * EntryBytes), half: KillAt is not null);
+            Apply(entriesSpan, half: KillAt is not null);
             KillAt?.Invoke("applied");
             WriteSlots(header);
+        }
+
+        /// <summary><see cref="Utility.HashBytes"/> of <paramref name="a"/> then <paramref name="b"/> as one span, with neither copied;
+        /// <paramref name="a"/> is of even length, so the two-byte steps fall where they would over the joined bytes.</summary>
+        internal static long HashOfTwo(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+        {
+            if ((a.Length & 1) != 0) throw new ArgumentException("the first part must be of even length", nameof(a));
+            const ulong magicno = 40343;
+            var hashState = Step(Step((ulong)(a.Length + b.Length), a), b);
+            return (long)Utility.Rotr64(magicno * hashState, 4);
+
+            static ulong Step(ulong hashState, ReadOnlySpan<byte> part)
+            {
+                foreach (var c in System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(part)) hashState = magicno * hashState + c;
+                return (part.Length & 1) > 0 ? magicno * hashState + part[^1] : hashState;
+            }
         }
 
         void Apply(ReadOnlySpan<byte> applied, bool half = false)
         {
             var count = applied.Length / EntryBytes;
             // in offset order, so adjacent buckets fill one buffered write instead of one write each
-            var order = new (ulong Offset, int At)[count];
-            for (var i = 0; i < count; i++) order[i] = (BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)), i);
-            Array.Sort(order);
-            for (var i = 0; i < count; i++)
+            var order = System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Rent(count);
+            try
             {
-                var at = applied.Slice(order[i].At * EntryBytes, EntryBytes);
-                SeekImage(HeaderBytes + (long)order[i].Offset);
-                image.Write(at[8..]);
-                if (half && i == count / 2) { image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                for (var i = 0; i < count; i++) order[i] = (BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)), i);
+                Array.Sort(order, 0, count);
+                for (var i = 0; i < count; i++)
+                {
+                    var at = applied.Slice(order[i].At * EntryBytes, EntryBytes);
+                    SeekImage(HeaderBytes + (long)order[i].Offset);
+                    image.Write(at[8..]);
+                    if (half && i == count / 2) { image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                }
             }
+            finally { System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Return(order); }
             image.Flush(flushToDisk: true);
         }
 

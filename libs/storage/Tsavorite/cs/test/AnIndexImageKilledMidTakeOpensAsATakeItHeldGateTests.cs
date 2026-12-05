@@ -127,6 +127,41 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(0, differ.Count, $"killed at {killAt}: chains that differ from the whole copy of that take: " + string.Join("; ", differ));
         }
 
+        /// <summary>mesh broker 12-05: each partial take copied its entries into a redo record, a large-object array every checkpoint
+        /// (310 MB in 20 s). The redo is written from the entries in place, and its hash is the one a reader checks over the whole record.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_partial_take_copies_no_entry_and_its_redo_hash_is_the_whole_records()
+        {
+            var rng = new Random(7);
+            foreach (var (a, b) in new[] { (0, 0), (112, 0), (112, 72), (112, 72 * 33), (2, 1), (112, 5) })
+            {
+                var (left, right) = (new byte[a], new byte[b]);
+                rng.NextBytes(left); rng.NextBytes(right);
+                ClassicAssert.AreEqual(Utility.HashBytes([.. left, .. right]), IndexImageFile.HashOfTwo(left, right), $"hash of {a} + {b} bytes");
+            }
+            Assert.Throws<ArgumentException>(() => IndexImageFile.HashOfTwo(new byte[3], new byte[2]));
+
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            using var file = IndexImageFile.Open(Path.Join(MethodTestDir, "ht.img"));
+            Upsert(store, 0, Keys, 1);
+            _ = file.Take(store, store.Log.TailAddress, sector);
+            Upsert(store, 0, Keys, 2);
+            _ = file.Take(store, store.Log.TailAddress, sector);   // warm: the entries buffer has grown to a take of every chain
+            Upsert(store, 0, Keys, 3);
+            var allocated = GC.GetAllocatedBytesForCurrentThread();
+            var take = file.Take(store, store.Log.TailAddress, sector);
+            allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            ClassicAssert.IsFalse(take.Whole, "CONTROL: a partial take");
+            var entries = take.Buckets * IndexImageFile.EntryBytes;
+            ClassicAssert.Greater(take.Buckets, 32, "CONTROL: the rewrite marked the chains of every key");
+            ClassicAssert.Less(allocated, entries / 2, $"a partial take allocated {allocated:N0} B; its entries alone are over {entries:N0} B");
+        }
+
         [Test]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
