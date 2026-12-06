@@ -104,7 +104,8 @@ namespace Tsavorite.core
         void FreeEntries()
         {
             NativeMemory.Free(entries);
-            (entries, entriesCapacity) = (null, 0);
+            entries = null;   // a pointer cannot be a tuple element (CS0306)
+            entriesCapacity = 0;
         }
 
         void IIndexImageSink.Begin(bool whole, long mainBuckets, ulong alignedMainBytes)
