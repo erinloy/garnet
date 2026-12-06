@@ -38,7 +38,10 @@ namespace Tsavorite.core
         bool whole;
         long mainBuckets;
         ulong alignedMainBytes;
-        byte[] entries = new byte[EntryBytes * 64];
+        // a partial take's entries live only while the take runs: a managed buffer kept its high-water mark for the process's life
+        // (mesh broker 12-06: 75.5 MB of gen2, 2^20 entries), and a fresh one each take was a large-object array per checkpoint
+        byte* entries;
+        long entriesCapacity;
         int entryCount;
 
         /// <summary>A test's kill: called at each named step of a take; a throw there leaves the files as a kill at that step would.</summary>
@@ -86,12 +89,22 @@ namespace Tsavorite.core
             if (current is null) store.MarkImageWhole();   // the file holds no take: no partial copy can patch it
             entryCount = 0;
             var take = Math.Max(current?.Take ?? 0, lastTake) + 1;   // never reused, so a redo left from before a whole take matches none
-            var copy = store.CopyDirtyChains(this, sectorSize);
-            var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
-            if (copy.Whole) WriteWhole(header);
-            else WritePartial(header);
-            (current, lastTake) = (header, take);
-            return copy;
+            try
+            {
+                var copy = store.CopyDirtyChains(this, sectorSize);
+                var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
+                if (copy.Whole) WriteWhole(header);
+                else WritePartial(header);
+                (current, lastTake) = (header, take);
+                return copy;
+            }
+            finally { FreeEntries(); }
+        }
+
+        void FreeEntries()
+        {
+            NativeMemory.Free(entries);
+            (entries, entriesCapacity) = (null, 0);
         }
 
         void IIndexImageSink.Begin(bool whole, long mainBuckets, ulong alignedMainBytes)
@@ -111,8 +124,13 @@ namespace Tsavorite.core
                 image.Write(new ReadOnlySpan<byte>(bucket, BucketBytes));
                 return;
             }
-            if ((entryCount + 1) * EntryBytes > entries.Length) Array.Resize(ref entries, entries.Length * 2);
-            var at = entries.AsSpan(entryCount++ * EntryBytes, EntryBytes);
+            if ((entryCount + 1L) * EntryBytes > entriesCapacity)
+            {
+                var grown = Math.Max(EntryBytes * 64L, entriesCapacity * 2);
+                entries = (byte*)NativeMemory.Realloc(entries, (nuint)grown);
+                entriesCapacity = grown;
+            }
+            var at = new Span<byte>(entries + (long)entryCount++ * EntryBytes, EntryBytes);
             BinaryPrimitives.WriteUInt64LittleEndian(at, offset);
             new ReadOnlySpan<byte>(bucket, BucketBytes).CopyTo(at[8..]);
         }
@@ -130,7 +148,7 @@ namespace Tsavorite.core
             // the redo: magic, header, count, entries, hash of all that came before it. Written from the entries in place: a record copy of
             // them was a large-object array every checkpoint (mesh broker 12-05: 310 MB in 20 s)
             const int Prefix = 16 + HeaderFields * 8;
-            var entriesSpan = entries.AsSpan(0, entryCount * EntryBytes);
+            var entriesSpan = new ReadOnlySpan<byte>(entries, checked(entryCount * EntryBytes));
             Span<byte> prefix = stackalloc byte[Prefix];
             BinaryPrimitives.WriteUInt64LittleEndian(prefix, RedoMagic);
             WriteHeaderFields(prefix[8..], header);
@@ -291,6 +309,7 @@ namespace Tsavorite.core
         {
             image.Dispose();
             redo.Dispose();
+            FreeEntries();
         }
     }
 }
