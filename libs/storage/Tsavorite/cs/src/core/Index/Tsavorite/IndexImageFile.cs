@@ -27,6 +27,8 @@ namespace Tsavorite.core
     public sealed unsafe class IndexImageFile : IIndexImageSink, IDisposable
     {
         internal const int HeaderBytes = 4096, SlotBytes = 512, BucketBytes = Constants.kEntriesPerBucket * sizeof(long), EntryBytes = 8 + BucketBytes;
+        /// <summary>The most one redo holds: it is one span when written and one array when read back.</summary>
+        internal const long HardRedoBytes = int.MaxValue - 4096;
         const ulong HeaderMagic = 0x3147_4D49_5844_4E49, RedoMagic = 0x3147_4D49_4F44_4552;   // "INDXIMG1", "REDOIMG1"
         const int HeaderFields = 12;
 
@@ -98,6 +100,13 @@ namespace Tsavorite.core
                 (current, lastTake) = (header, take);
                 return copy;
             }
+            catch
+            {
+                // the copy took (zeroed) the marks of every chain it reached before the throw, and nothing else holds them: a later partial
+                // take would leave those chains stale in the image, so the next take copies every chain
+                store.MarkImageWhole();
+                throw;
+            }
             finally { FreeEntries(); }
         }
 
@@ -125,6 +134,8 @@ namespace Tsavorite.core
                 image.Write(new ReadOnlySpan<byte>(bucket, BucketBytes));
                 return;
             }
+            if ((entryCount + 1L) * EntryBytes > HardRedoBytes)
+                throw new InvalidOperationException($"a partial index image take reached {entryCount:N0} buckets, past the {HardRedoBytes:N0} B one redo holds; the next take is whole");
             if ((entryCount + 1L) * EntryBytes > entriesCapacity)
             {
                 var grown = Math.Max(EntryBytes * 64L, entriesCapacity * 2);

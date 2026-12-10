@@ -1,0 +1,79 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System.IO;
+using Garnet.test;
+using NUnit.Framework;
+using NUnit.Framework.Legacy;
+using Tsavorite.core;
+using static Tsavorite.test.TestUtils;
+
+namespace Tsavorite.test
+{
+    using StructAllocator = SpanByteAllocator<StoreFunctions<KeyStruct.Comparer, SpanByteRecordTriggers>>;
+    using StructStoreFunctions = StoreFunctions<KeyStruct.Comparer, SpanByteRecordTriggers>;
+
+    /// <summary>
+    /// AN INDEX IMAGE TAKE PAST ITS REDO CAP IS WHOLE (SPARK 12-10).
+    ///
+    /// <para>A partial take writes a redo of 72 B per marked chain, one span written and one array read back. SPARK marked so many
+    /// chains between checkpoints that the redo's length passed int and every take threw OverflowException, four in a row, so its
+    /// store could not persist. Here the cap is set to 100 chains' worth: 8 writes leave a take partial, writes that mark every chain
+    /// make the next take whole, and the kept image still equals a whole copy.</para>
+    /// </summary>
+    [TestFixture]
+    internal class AnIndexImageTakePastItsRedoCapIsWholeGateTests : TestBase
+    {
+        private const int Chains = 1 << 10;
+
+        [SetUp]
+        public void Setup() { DeleteDirectory(MethodTestDir); _ = Directory.CreateDirectory(MethodTestDir); }
+
+        [TearDown]
+        public void TearDown() => OnTearDown();
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_that_marked_more_than_its_image_holds_is_whole()
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = Chains * 64L, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 20, SegmentSize = 1L << 22, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImageMaxRedoBytes = 100 * IndexImageFile.EntryBytes;
+            var sector = (int)device.SectorSize;
+            using var s = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
+
+            void Write(int from, int count)
+            {
+                for (var i = from; i < from + count; i++)
+                {
+                    var k = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                    var v = new ValueStruct { vfield1 = i, vfield2 = i };
+                    _ = s.BasicContext.Upsert(k, SpanByte.FromPinnedVariable(ref v), Empty.Default);
+                }
+            }
+
+            var kept = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            ClassicAssert.IsTrue(store.CopyDirtyChains(kept, sector).Whole, "the first take after arming copies every chain");
+
+            Write(0, 8);
+            var few = store.CopyDirtyChains(kept, sector);
+            ClassicAssert.IsFalse(few.Whole, $"8 writes marked {few.Chains} chain(s) of {Chains}, yet the take was whole: nothing here would tell a partial take from a whole one");
+
+            Write(1_000, Chains * 16);
+            var many = store.CopyDirtyChains(kept, sector);
+            ClassicAssert.IsTrue(many.Whole, $"{Chains * 16:N0} writes marked nearly every chain and the take stayed partial ({many.Chains:N0} chains): its redo outgrows the image it patches");
+            ClassicAssert.AreEqual(Chains, many.Chains, "a whole take copies every chain");
+
+            var whole = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            store.MarkImageWhole();
+            _ = store.CopyDirtyChains(whole, sector);
+            var differ = AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Differences(kept, whole);
+            ClassicAssert.AreEqual(0, differ.Count, "chains stale in the kept image: " + string.Join("; ", differ.GetRange(0, System.Math.Min(5, differ.Count))));
+        }
+    }
+}

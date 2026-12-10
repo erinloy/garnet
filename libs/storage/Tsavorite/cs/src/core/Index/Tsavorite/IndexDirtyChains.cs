@@ -82,6 +82,10 @@ namespace Tsavorite.core
         /// checkpoint. The image keeps its older take, which pairs with a later checkpoint and replays further, or none, and recovery reads the index.</summary>
         public bool IndexImageDefersWholeTake { get; set; }
 
+        /// <summary>The largest redo a partial take is let write, counted 72 B a marked chain; above it the take is whole. Half the
+        /// <see cref="IndexImageFile.HardRedoBytes"/> one redo can hold, so chains with overflow buckets still fit.</summary>
+        public long IndexImageMaxRedoBytes { get; set; } = IndexImageFile.HardRedoBytes / 2;
+
         /// <summary>How many whole takes a deadline deferred.</summary>
         public long IndexImageWholeTakesDeferred { get; private set; }
 
@@ -122,6 +126,15 @@ namespace Tsavorite.core
                 var sector = (ulong)sectorSize;
                 var mainBytes = (ulong)(table.size * sizeof(HashBucket));
                 var alignedMainBytes = (mainBytes + (sector - 1)) & ~(sector - 1);
+                // a partial take whose redo (72 B a marked chain, more for its overflow buckets) would pass IndexImageMaxRedoBytes is taken
+                // whole: a redo is one span and is read back as one array (SPARK 12-10: 4 checkpoints in a row threw OverflowException at
+                // entryCount * EntryBytes past int, so its store could not persist)
+                if (!whole)
+                {
+                    long marked = 0;
+                    for (var w = 0; w < dirty.Length; w++) marked += BitOperations.PopCount((ulong)Volatile.Read(ref dirty[w]));
+                    whole = marked * IndexImageFile.EntryBytes > IndexImageMaxRedoBytes;
+                }
                 sink.Begin(whole, table.size, alignedMainBytes);
                 var fix = CheckpointFix(clean: true);
                 BeginCleanCheckpoint(armed: true);
