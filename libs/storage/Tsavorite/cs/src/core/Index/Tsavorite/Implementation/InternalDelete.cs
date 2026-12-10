@@ -130,7 +130,13 @@ namespace Tsavorite.core
                     {
                         // Dispose resources and decrement value heap BEFORE setting Tombstone,
                         // so that GetValueHeapMemorySize returns the correct pre-tombstone value.
+                        // A store whose tombstones carry an ETag keeps the one InPlaceDeleter just set: the dispose clears the record's
+                        // optionals, and an in-place tombstone without its ETag ordered below every stamped write of its key (Ziltch
+                        // rg 12-10: a farm's deleted oracle claim read back, its unstamped tombstone outranked by the older value).
+                        var keptETag = TombstonesCarryETag ? srcLogRecord.ETag : LogRecord.NoETag;
                         OnDispose(ref srcLogRecord, DisposeReason.Deleted);
+                        if (keptETag != LogRecord.NoETag && !srcLogRecord.TrySetETag(keptETag))
+                            throw new TsavoriteException("an in-place tombstone could not keep the ETag its deleter set: the dispose returned less filler than the ETag it removed");
 
                         srcLogRecord.InfoRef.SetTombstone();
                         srcLogRecord.InfoRef.SetModified();
