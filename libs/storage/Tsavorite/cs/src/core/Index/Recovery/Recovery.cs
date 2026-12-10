@@ -484,7 +484,7 @@ namespace Tsavorite.core
             if (image is { } fromImage)
             {
                 _ = GetInitialRecoveryAddress(default, recoveredHLCInfo, out _);   // the system state; the image names where replay starts
-                recoverFromAddress = fromImage.StartAddress;
+                recoverFromAddress = Math.Max(fromImage.StartAddress, recoveredHLCInfo.info.beginAddress);   // below begin is truncated
             }
             if (image is not null || !GetInitialRecoveryAddress(recoveredICInfo, recoveredHLCInfo, out recoverFromAddress))
             {

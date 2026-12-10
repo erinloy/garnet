@@ -424,7 +424,7 @@ namespace Tsavorite.core
 
         /// <summary>As the public form; also hands back the completion of the run it started (null when it started none).</summary>
         internal bool TryInitiateHybridLogCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CheckpointType checkpointType,
-            IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken)
+            IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, CancellationToken cancellationToken, bool indexImage = true)
         {
             IStateMachine stateMachine;
 
@@ -439,7 +439,9 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.HybridLogOnly(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, TakeIndexImage);
+            // a take without the image leaves its marks for the next take that has it; an older image still pairs with a later log
+            // checkpoint (ImageThatPairs reads only its start and final addresses), so recovery replays a little further from it
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, indexImage ? TakeIndexImage : null);
         }
 
         /// <summary>
@@ -455,10 +457,19 @@ namespace Tsavorite.core
         /// token: Token for taken checkpoint
         /// Await task to complete checkpoint, if initiated successfully
         /// </returns>
-        public async ValueTask<(bool success, Guid token)> TakeHybridLogCheckpointAsync(CheckpointType checkpointType,
+        public ValueTask<(bool success, Guid token)> TakeHybridLogCheckpointAsync(CheckpointType checkpointType,
+            CancellationToken cancellationToken = default)
+            => TakeHybridLogCheckpointAsync(checkpointType, indexImage: true, cancellationToken);
+
+        /// <summary>
+        /// Take log-only checkpoint, choosing whether it brings the index image current. A durable-ack barrier passes false: the image
+        /// take is synchronous work under the driver's claim (copy of the dirty chains, a flushed redo, a flushed apply), and paid on
+        /// every ack it was most of the barrier's wall (mesh broker 12-10: 5,996 s of take over 2,210 barriers in a 8,420 s life).
+        /// </summary>
+        public async ValueTask<(bool success, Guid token)> TakeHybridLogCheckpointAsync(CheckpointType checkpointType, bool indexImage,
             CancellationToken cancellationToken = default)
         {
-            var success = TryInitiateHybridLogCheckpoint(out Guid token, out var completion, checkpointType, null, cancellationToken);
+            var success = TryInitiateHybridLogCheckpoint(out Guid token, out var completion, checkpointType, null, cancellationToken, indexImage);
 
             if (success)
                 await CompleteStartedCheckpointAsync(completion, cancellationToken).ConfigureAwait(false);

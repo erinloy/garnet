@@ -28,7 +28,8 @@ namespace Tsavorite.core
             else if (!useNativeHashIndex) why = "the hash index is not direct-VM (KVSettings.NativeHashIndex)";
             else if (h.FinalAddress <= 0) why = "the take names no final address (written before it was recorded)";
             else if (h.FinalAddress > log.info.finalLogicalAddress) why = $"the take ends at {h.FinalAddress}, past the log checkpoint's final {log.info.finalLogicalAddress}";
-            else if (h.StartAddress < log.info.beginAddress) why = $"the take replays from {h.StartAddress}, below the log's begin {log.info.beginAddress}";
+            // A take older than the log's begin still pairs: its entries below begin name no reachable record (a read stops at begin), every
+            // live record below begin was copied above it before the shift, and replay starts at max(take start, begin) like an index checkpoint.
             else if (h.MainBuckets <= 0 || (h.MainBuckets & (h.MainBuckets - 1)) != 0) why = $"the take's table of {h.MainBuckets} buckets is not a power of two";
             else return h;
             LastImageRefusal = why;
