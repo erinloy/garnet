@@ -70,6 +70,8 @@ namespace Tsavorite.core
                             _ = System.Threading.Interlocked.Increment(ref readCacheInsertsBelowMemory);
                             return false;   // the chain goes on below memory inside the bound: unknown without IO, so nothing is cached
                         }
+                        if (!AdmitToReadCache(stackCtx.hei.hash))
+                            return false;   // refused by the read cache's admission (counted there)
                         if (TryCopyToReadCache(in source, sessionFunctions, ref operationState, ref stackCtx))
                         {
                             _ = System.Threading.Interlocked.Increment(ref readCacheInsertsLanded);

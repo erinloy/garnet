@@ -90,6 +90,7 @@ namespace Tsavorite.core
                         // the hit count. Only answers cost the same either way — the path is the observable here
                         // (see ReadCacheHits; the miss denominator is the caller's pending/disk-read count).
                         System.Threading.Interlocked.Increment(ref _readCacheHits);
+                        NoteReadCacheHit(stackCtx.hei.hash);   // the admission's frequency counts every hit
 
                         // Note: When session is in PREPARE phase, a read-cache record cannot be new-version. This is because a new-version record
                         // insertion would have invalidated the read-cache entry, and before the new-version record can go to disk become eligible
@@ -194,7 +195,7 @@ namespace Tsavorite.core
                 status = ConditionalCopyToTail(sessionFunctions, ref operationState, stackCtx.hei.hash, in srcLogRecord, ref stackCtx, wantIO: false);
                 return status;
             }
-            if (operationState.readCopyOptions.CopyTo == ReadCopyTo.ReadCache && TryCopyToReadCache(in srcLogRecord, sessionFunctions, ref operationState, ref stackCtx))
+            if (operationState.readCopyOptions.CopyTo == ReadCopyTo.ReadCache && TryAdmitToReadCache(in srcLogRecord, sessionFunctions, ref operationState, ref stackCtx))
             {
                 // Copy to read cache is "best effort"; we don't return an error if it fails.
                 return OperationStatus.SUCCESS | OperationStatus.COPIED_RECORD_TO_READ_CACHE;

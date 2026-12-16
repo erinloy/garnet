@@ -1,0 +1,220 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Threading;
+
+namespace Tsavorite.core
+{
+    /// <summary>
+    /// TinyLFU's frequency sketch (Einziger, Friedman and Manes, "TinyLFU: A Highly Efficient Cache Admission Policy", 2017): a count-min
+    /// sketch of 4-bit counters, sixteen to a word, four counters a key. Fixed-size: its bytes are set at construction and never grow with
+    /// the keys seen. Aging is the paper's reset: after <see cref="SampleSize"/> increments every counter is halved, so a key's estimate
+    /// is its recent frequency. The halving is done inline by the increment that crosses the sample (no timer, no thread).
+    /// Concurrent increments race benignly: a lost one under-counts by one, and a reset racing an increment may halve it.
+    /// </summary>
+    public sealed class ReadCacheFrequencySketch
+    {
+        private const long ResetMask = 0x7777_7777_7777_7777L;
+        private static readonly ulong[] Seeds = [0x9E3779B97F4A7C15UL, 0xC2B2AE3D27D4EB4FUL, 0x165667B19E3779F9UL, 0xD6E8FEB86659FD93UL];
+
+        private readonly long[] table;
+        private readonly int indexShift;
+        private long size;
+        private int resetting;
+        private long resets;
+
+        /// <summary>A sketch of at most <paramref name="bytes"/> (rounded down to a power of two words, at least one).</summary>
+        public ReadCacheFrequencySketch(long bytes)
+        {
+            var words = (long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(8, bytes) / 8 + 1) >> 1;
+            words = Math.Clamp(words, 1, 1L << 30);
+            table = new long[words];
+            indexShift = 64 - BitOperations.Log2((ulong)words);
+            SampleSize = 10 * words;   // the paper's W: ten increments a word (one word ~ one cached record at the band's sizing)
+        }
+
+        /// <summary>The bytes this sketch holds, fixed for its life.</summary>
+        public long Bytes => (long)table.Length * sizeof(long);
+
+        /// <summary>Increments between two halvings of every counter.</summary>
+        public long SampleSize { get; }
+
+        /// <summary>Halvings done.</summary>
+        public long Resets => Interlocked.Read(ref resets);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private (int Index, int Shift) Slot(long hash, int row)
+        {
+            var h = ((ulong)hash ^ (ulong)row) * Seeds[row];
+            h ^= h >> 29;
+            var index = indexShift == 64 ? 0 : (int)(h >> indexShift);
+            return (index, (int)(h & 15) << 2);
+        }
+
+        /// <summary>The key's estimated recent frequency: the least of its four counters (0..15).</summary>
+        public int Frequency(long hash)
+        {
+            var least = 15;
+            for (var row = 0; row < 4; row++)
+            {
+                var (index, shift) = Slot(hash, row);
+                least = Math.Min(least, (int)((Volatile.Read(ref table[index]) >>> shift) & 15));
+            }
+            return least;
+        }
+
+        /// <summary>Counts one access of the key and returns its estimate after it.</summary>
+        public int Increment(long hash)
+        {
+            var added = false;
+            for (var row = 0; row < 4; row++)
+            {
+                var (index, shift) = Slot(hash, row);
+                ref var word = ref table[index];
+                for (var seen = Volatile.Read(ref word); ((seen >>> shift) & 15) < 15;)
+                {
+                    var was = Interlocked.CompareExchange(ref word, seen + (1L << shift), seen);
+                    if (was == seen) { added = true; break; }
+                    seen = was;
+                }
+            }
+            if (added && Interlocked.Increment(ref size) >= SampleSize)
+                Reset();
+            return Frequency(hash);
+        }
+
+        // Every counter halved, and the sample with it: one thread does it, the others go on counting.
+        private void Reset()
+        {
+            if (Interlocked.CompareExchange(ref resetting, 1, 0) != 0)
+                return;
+            try
+            {
+                if (Interlocked.Read(ref size) < SampleSize)
+                    return;
+                for (var i = 0; i < table.Length; i++)
+                {
+                    for (var seen = Volatile.Read(ref table[i]); ;)
+                    {
+                        var was = Interlocked.CompareExchange(ref table[i], (seen >>> 1) & ResetMask, seen);
+                        if (was == seen) break;
+                        seen = was;
+                    }
+                }
+                _ = Interlocked.Exchange(ref size, Interlocked.Read(ref size) / 2);
+                _ = Interlocked.Increment(ref resets);
+            }
+            finally
+            {
+                Volatile.Write(ref resetting, 0);
+            }
+        }
+    }
+
+    public unsafe partial class TsavoriteKV<TStoreFunctions, TAllocator> : TsavoriteBase
+        where TStoreFunctions : IStoreFunctions
+        where TAllocator : IAllocator<TStoreFunctions>
+    {
+        /// <summary>The read cache's admission (TinyLFU over its FIFO log); null admits every copy, the FIFO it was.</summary>
+        ReadCacheFrequencySketch readCacheAdmission;
+
+        long readCacheAdmitsRoom, readCacheAdmitsBeat, readCacheAdmitsRefused, readCacheAdmitsNoVictim, readCacheVictimCursor;
+
+        /// <summary>The read cache admits a device or cold copy only while it has room or the copy's frequency beats a victim's at its head by more than one read
+        /// (the record the next page turn evicts). A hit is counted in the sketch; a second chance is a hit and is never refused. The sketch's
+        /// bytes are its owner's to count (a band counts them against its target). Null: every copy is admitted, a FIFO.</summary>
+        public void SetReadCacheAdmission(ReadCacheFrequencySketch sketch) => readCacheAdmission = sketch;
+
+        /// <summary>The admission this read cache uses, or null for none.</summary>
+        public ReadCacheFrequencySketch ReadCacheAdmission => readCacheAdmission;
+
+        /// <summary>Read-cache copies by admission: admitted with room to spare (no eviction), admitted by beating the head's victim, refused,
+        /// and admitted because no victim could be read at the head (counted, never silent).</summary>
+        public (long Room, long Beat, long Refused, long NoVictim) ReadCacheAdmissions =>
+            (Interlocked.Read(ref readCacheAdmitsRoom), Interlocked.Read(ref readCacheAdmitsBeat), Interlocked.Read(ref readCacheAdmitsRefused), Interlocked.Read(ref readCacheAdmitsNoVictim));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void NoteReadCacheHit(long keyHash) => readCacheAdmission?.Increment(keyHash);
+
+        /// <summary>A device or cold copy to the read cache, if admitted. Called under the epoch, as every copy is.</summary>
+        internal bool TryAdmitToReadCache<TInput, TOutput, TContext, TSessionFunctionsWrapper, TSourceLogRecord>(in TSourceLogRecord inputLogRecord, TSessionFunctionsWrapper sessionFunctions,
+                                        ref OperationState<TInput, TOutput, TContext> operationState, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+            where TSourceLogRecord : ISourceLogRecord
+            => AdmitToReadCache(stackCtx.hei.hash) && TryCopyToReadCache(in inputLogRecord, sessionFunctions, ref operationState, ref stackCtx);
+
+        bool AdmitToReadCache(long keyHash)
+        {
+            if (readCacheAdmission is not { } sketch)
+                return true;
+            var candidate = sketch.Increment(keyHash);
+            // Room: the tail's page is not yet the one whose turn evicts the head, so a copy displaces nothing.
+            var head = readcacheBase.HeadAddress;
+            if (readcacheBase.GetPage(readcacheBase.GetTailAddress()) - readcacheBase.GetPage(head) + 1 < readcacheBase.MaxAllocatedPageCount)
+            {
+                _ = Interlocked.Increment(ref readCacheAdmitsRoom);
+                return true;
+            }
+            if (!TryReadCacheVictim(head, out var victimHash))
+            {
+                _ = Interlocked.Increment(ref readCacheAdmitsNoVictim);
+                return true;
+            }
+            // By more than one: a loop reads every key once a pass, so a victim not yet read this pass trails the candidate just counted by
+            // exactly one; a strict "greater" admitted every such candidate and churned the cache (12-15 gate: 0.3% hits on a 4x loop).
+            if (candidate > sketch.Frequency(victimHash) + AdmissionMargin)
+            {
+                _ = Interlocked.Increment(ref readCacheAdmitsBeat);
+                return true;
+            }
+            _ = Interlocked.Increment(ref readCacheAdmitsRefused);
+            return false;
+        }
+
+        /// <summary>How far a candidate's frequency must pass the victim's beyond equal: one read's worth (see AdmitToReadCache).</summary>
+        internal const int AdmissionMargin = 1;
+
+        /// <summary>Words of the head page's start bitmap a victim search reads before it gives up.</summary>
+        internal const int VictimSearchWords = 16;
+
+        // A live record on the head page (the next to be evicted), found from a rotating word of the page's start bitmap. Under the epoch the
+        // head page stays open while this reads it, though HeadAddress may move past it.
+        bool TryReadCacheVictim(long head, out long victimHash)
+        {
+            victimHash = 0;
+            var page = readcacheBase.GetPage(head);
+            var pageStart = page << readcacheBase.LogPageSizeBits;
+            var firstWord = (long)readcacheBase.GetPageIndexForPage(page) * readCacheStartWordsPerPage;
+            var headSlot = (head - pageStart) >> 3;
+            var from = headSlot >> 6;
+            var words = readCacheStartWordsPerPage - from;
+            if (words <= 0)
+                return false;
+            var start = from + (long)((ulong)Interlocked.Increment(ref readCacheVictimCursor) % (ulong)words);
+            for (var n = 0; n < Math.Min(VictimSearchWords, words); n++)
+            {
+                var w = from + (start - from + n) % words;
+                var bits = (ulong)Volatile.Read(ref readCacheStarts[firstWord + w]);
+                if (w == from)
+                    bits &= ulong.MaxValue << (int)(headSlot & 63);
+                while (bits != 0)
+                {
+                    var bit = BitOperations.TrailingZeroCount(bits);
+                    bits &= bits - 1;
+                    var address = pageStart + ((w << 6) + bit << 3);
+                    var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(address));
+                    var info = logRecord.Info;
+                    // a promoted hit's old copy (Invalid) and a copy in no chain are not what the turn takes from a key
+                    if (info.IsNull || info.Invalid || info.PreviousAddress == LogAddress.kTempInvalidAddress)
+                        continue;
+                    victimHash = storeFunctions.GetKeyHashCode64(logRecord);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+}

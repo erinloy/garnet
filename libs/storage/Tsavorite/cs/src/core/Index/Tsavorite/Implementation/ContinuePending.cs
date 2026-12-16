@@ -176,7 +176,7 @@ namespace Tsavorite.core
                                 && !stackCtx.recSrc.HasReadCacheSrc)
                         {
                             // The read cache keeps the tombstone the device read found, as it keeps a live record: the next read of this deleted key is answered in memory.
-                            _ = TryCopyToReadCache(in pendingState.diskLogRecord, sessionFunctions, ref operationState, ref stackCtx);
+                            _ = TryAdmitToReadCache(in pendingState.diskLogRecord, sessionFunctions, ref operationState, ref stackCtx);
                         }
                         return operationState.TombstoneNotFound;
                     }
@@ -222,7 +222,7 @@ namespace Tsavorite.core
                             status = ConditionalCopyToTail(sessionFunctions, ref operationState, pendingState.keyHash, in pendingState.diskLogRecord, ref stackCtx);
                         }
                         else if (operationState.readCopyOptions.CopyTo == ReadCopyTo.ReadCache && !stackCtx.recSrc.HasReadCacheSrc
-                                && TryCopyToReadCache(in pendingState.diskLogRecord, sessionFunctions, ref operationState, ref stackCtx))
+                                && TryAdmitToReadCache(in pendingState.diskLogRecord, sessionFunctions, ref operationState, ref stackCtx))
                             status |= OperationStatus.COPIED_RECORD_TO_READ_CACHE;
                     }
                     else
