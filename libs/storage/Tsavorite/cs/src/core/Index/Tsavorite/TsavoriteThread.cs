@@ -73,6 +73,40 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>
+        /// As <see cref="InternalCompletePending{TInput, TOutput, TContext, TSessionFunctionsWrapper}(TSessionFunctionsWrapper, bool, CompletedOutputIterator{TInput, TOutput, TContext})"/>
+        /// with wait, except the wait ends once <paramref name="waitBound"/> passes with an operation still pending: an I/O whose completion
+        /// never arrives fails its waiter instead of holding it forever. Returns false then, with the session still pending; the session's
+        /// Dispose would wait for that completion, so the caller abandons it.
+        /// </summary>
+        internal bool InternalCompletePendingWithin<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, System.TimeSpan waitBound,
+                                                                                     CompletedOutputIterator<TInput, TOutput, TContext> completedOutputs = null)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            var started = Stopwatch.GetTimestamp();
+            while (true)
+            {
+                InternalCompletePendingRequests<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, completedOutputs);
+                if (sessionFunctions.Ctx.HasNoPendingRequests)
+                    return true;
+
+                var left = waitBound - Stopwatch.GetElapsedTime(started);
+                if (left <= System.TimeSpan.Zero || !sessionFunctions.Ctx.WaitPending(epoch, left))
+                {
+                    // One last drain: a completion that landed as the bound passed is an answer, not a loss.
+                    InternalCompletePendingRequests<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, completedOutputs);
+                    return sessionFunctions.Ctx.HasNoPendingRequests;
+                }
+
+                InternalCompletePendingRequests<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, completedOutputs);
+                if (sessionFunctions.Ctx.HasNoPendingRequests)
+                    return true;
+
+                InternalRefresh<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions);
+                _ = Thread.Yield();
+            }
+        }
+
         internal bool InRestPhase() => stateMachineDriver.SystemState.Phase == Phase.REST;
 
         #region Complete Pending Requests

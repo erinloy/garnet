@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -155,6 +156,22 @@ namespace Tsavorite.core
                     {
                         epoch.Resume();
                     }
+                }
+            }
+
+            /// <summary>As <see cref="WaitPending(LightEpoch)"/>, but returns false once <paramref name="timeout"/> passes with no completion.</summary>
+            public bool WaitPending(LightEpoch epoch, TimeSpan timeout)
+            {
+                if (SyncIoPendingCount == 0)
+                    return true;
+                try
+                {
+                    epoch.Suspend();
+                    return readyResponses.WaitForEntry(timeout);
+                }
+                finally
+                {
+                    epoch.Resume();
                 }
             }
 

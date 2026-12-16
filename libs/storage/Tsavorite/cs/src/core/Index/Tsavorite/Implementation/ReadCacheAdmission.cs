@@ -69,7 +69,6 @@ namespace Tsavorite.core
         /// <summary>Counts one access of the key and returns its estimate after it.</summary>
         public int Increment(long hash)
         {
-            var added = false;
             for (var row = 0; row < 4; row++)
             {
                 var (index, shift) = Slot(hash, row);
@@ -77,11 +76,15 @@ namespace Tsavorite.core
                 for (var seen = Volatile.Read(ref word); ((seen >>> shift) & 15) < 15;)
                 {
                     var was = Interlocked.CompareExchange(ref word, seen + (1L << shift), seen);
-                    if (was == seen) { added = true; break; }
+                    if (was == seen) break;
                     seen = was;
                 }
             }
-            if (added && Interlocked.Increment(ref size) >= SampleSize)
+            // EVERY ACCESS IS IN THE SAMPLE, a saturated key's too (the paper's W counts accesses). Counting only increments that moved a
+            // counter froze the cache (rg 12-16, nightly c13ca84b3e): a B+-tree page read ~200 times in its key range saturates at 15 in 15 reads,
+            // so a sweep's whole sample was ~15 increments a page; the sample (81,920) was never reached, nothing was ever halved, every
+            // victim stayed at 15, no candidate could pass 15 + 1, and the store refused 242,931 of 243,682 copies with 0 beats and 0 resets.
+            if (Interlocked.Increment(ref size) >= SampleSize)
                 Reset();
             return Frequency(hash);
         }

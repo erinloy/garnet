@@ -145,6 +145,29 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// Wait for queue to have at least one entry, or until <paramref name="timeout"/> passes.
+        /// </summary>
+        /// <returns>False when the timeout passed with the queue still empty.</returns>
+        public bool WaitForEntry(TimeSpan timeout)
+        {
+            if (queue.Count > 0)
+                return true;
+
+            _ = Interlocked.Increment(ref waiterCount);
+            try
+            {
+                // The same re-check as WaitForEntry(): a producer that read waiterCount==0 skipped its Release.
+                if (queue.Count > 0)
+                    return true;
+                return semaphore.Wait(timeout) || queue.Count > 0;
+            }
+            finally
+            {
+                _ = Interlocked.Decrement(ref waiterCount);
+            }
+        }
+
+        /// <summary>
         /// Wait for queue to have at least one entry
         /// </summary>
         /// <param name="token"></param>

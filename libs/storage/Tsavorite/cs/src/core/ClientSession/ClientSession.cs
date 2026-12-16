@@ -251,6 +251,24 @@ namespace Tsavorite.core
             return result;
         }
 
+        /// <summary>Completes pending operations with outputs, waiting at most <paramref name="waitBound"/> for their I/O. False: the bound
+        /// passed with an operation still pending (its completion never arrived); the session must then be abandoned, not disposed.</summary>
+        internal bool CompletePendingWithOutputsWithin<TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, out CompletedOutputIterator<TInput, TOutput, TContext> completedOutputs, System.TimeSpan waitBound)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            InitializeCompletedOutputs();
+            UnsafeResumeThread(sessionFunctions);
+            try
+            {
+                completedOutputs = this.completedOutputs;
+                return store.InternalCompletePendingWithin(sessionFunctions, waitBound, completedOutputs);
+            }
+            finally
+            {
+                UnsafeSuspendThread();
+            }
+        }
+
         /// <summary>
         /// Synchronously complete outstanding pending synchronous operations, returning outputs for the completed operations.
         /// Assumes epoch protection is managed by user. Async operations must be completed individually.

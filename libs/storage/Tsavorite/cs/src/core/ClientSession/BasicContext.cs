@@ -66,6 +66,12 @@ namespace Tsavorite.core
         public bool CompletePendingWithOutputs(out CompletedOutputIterator<TInput, TOutput, TContext> completedOutputs, bool wait = false, bool spinWaitForCommit = false)
             => clientSession.CompletePendingWithOutputs(sessionFunctions, out completedOutputs, wait, spinWaitForCommit);
 
+        /// <summary>Completes pending operations with outputs, waiting at most <paramref name="waitBound"/> for their I/O. Returns false when
+        /// the bound passed with an operation still pending: its device completion never arrived. The session still holds that operation,
+        /// and its Dispose would wait for it forever, so the caller abandons the session.</summary>
+        public bool CompletePendingWithOutputs(out CompletedOutputIterator<TInput, TOutput, TContext> completedOutputs, System.TimeSpan waitBound)
+            => clientSession.CompletePendingWithOutputsWithin(sessionFunctions, out completedOutputs, waitBound);
+
         /// <inheritdoc/>
         public ValueTask CompletePendingAsync(bool waitForCommit = false, CancellationToken token = default)
             => clientSession.CompletePendingAsync(sessionFunctions, waitForCommit, token);
