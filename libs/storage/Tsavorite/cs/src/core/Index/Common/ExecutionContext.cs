@@ -167,7 +167,7 @@ namespace Tsavorite.core
                 try
                 {
                     epoch.Suspend();
-                    return readyResponses.WaitForEntry(timeout);
+                    return readyResponses.WaitForEntryWithin(timeout);
                 }
                 finally
                 {

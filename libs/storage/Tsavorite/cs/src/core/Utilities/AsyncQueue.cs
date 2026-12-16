@@ -148,7 +148,7 @@ namespace Tsavorite.core
         /// Wait for queue to have at least one entry, or until <paramref name="timeout"/> passes.
         /// </summary>
         /// <returns>False when the timeout passed with the queue still empty.</returns>
-        public bool WaitForEntry(TimeSpan timeout)
+        public bool WaitForEntryWithin(TimeSpan timeout)
         {
             if (queue.Count > 0)
                 return true;
