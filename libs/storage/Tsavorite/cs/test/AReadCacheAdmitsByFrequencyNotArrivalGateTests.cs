@@ -29,7 +29,7 @@ namespace Tsavorite.test
         private ClientSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions, StructStoreFunctions, StructAllocator> session;
         private IDevice log;
 
-        private void Open(bool admits)
+        private void Open(bool admits, bool window = true)
         {
             DeleteDirectory(MethodTestDir, wait: true);
             log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "admission.log"), deleteOnClose: true);
@@ -40,7 +40,7 @@ namespace Tsavorite.test
             session = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
             MeasureRecordBytes();
             // the sketch at a word a record the cache holds, as a band sizes it (one word per BytesPerSketchWord of cache)
-            store.SetReadCacheAdmission(admits ? new ReadCacheFrequencySketch(Capacity() * sizeof(long)) : null);
+            store.SetReadCacheAdmission(admits ? new ReadCacheFrequencySketch(Capacity() * sizeof(long), window) : null);
         }
 
         private void Close()
@@ -132,6 +132,35 @@ namespace Tsavorite.test
             ClassicAssert.Less(fifo, 0.05, $"MUTANT (FIFO): a loop past the cache ages every record out before its next read ({fifo:P1})");
             ClassicAssert.Greater(tinyLfu, 0.5 / timesTheCache,
                 $"admission keeps a fixed share of the loop: at least half its share of the working set ({tinyLfu:P1} at {timesTheCache}x; FIFO {fifo:P1})");
+        }
+
+        /// <summary>rg 12-16 (Ziltch broker, after the aging fix): 76% of copies refused while 16.8M device re-reads came back within 32 MiB of a
+        /// 256 MiB cache. A hot set saturates its counters, so every head victim stands at the top and no newcomer passes it by two. W-TinyLFU's
+        /// window admits a key refused once and asked again while the window still names it. MUTANT: the sketch with no window (TinyLFU as it was).</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("ReadCache")]
+        public void A_key_re_read_soon_after_its_refusal_is_admitted_over_a_saturated_hot_set([Values] bool window)
+        {
+            Open(admits: true, window);
+            var hot = (int)Capacity();
+            _ = Loop(0, hot, 12);   // a hot set the size of the cache, read until its counters saturate
+            var refused = store.ReadCacheAdmissions.Refused;
+            const int Newcomers = 200;
+            long held = 0;
+            for (var k = 2_000_000; k < 2_000_000 + Newcomers; k++)
+            {
+                _ = Get(k);   // first sight: refused
+                _ = Get(k);   // asked again at once
+                if (Get(k))
+                    held++;
+            }
+            ClassicAssert.Greater(store.ReadCacheAdmissions.Refused, refused, "PREMISE: the cache was full and admission refused the newcomers' first copies");
+            TestContext.Progress.WriteLine($"{(window ? "W-TinyLFU" : "TinyLFU")}: {held} of {Newcomers} newcomers held on their third read; window admits {store.ReadCacheAdmitsWindow}");
+            if (window)
+                ClassicAssert.GreaterOrEqual(held, Newcomers * 9 / 10, $"a key refused and asked again at once is admitted by the window ({held} of {Newcomers})");
+            else
+                ClassicAssert.Less(held, Newcomers / 10, $"MUTANT (no window): a saturated hot set refuses every newcomer however soon it is asked again ({held} of {Newcomers})");
         }
 
         [Test]

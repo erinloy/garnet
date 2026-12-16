@@ -22,22 +22,57 @@ namespace Tsavorite.core
 
         private readonly long[] table;
         private readonly int indexShift;
+
+        // W-TinyLFU's window, as a FIFO log can hold it (rg 12-16, Ziltch broker: 76% of copies refused while 16.8M device re-reads came back
+        // within 32 MiB of a 256 MiB cache). A saturated hot set holds every head victim at 15, and a candidate must pass it by two, so a key
+        // re-read in a burst never got in before its counters could agree. The window remembers the keys just refused, direct-mapped by hash
+        // (a quarter word a sketch word: ~0.8% of a band's bytes); a key refused and asked again while its slot still names it is admitted by
+        // recency. A slot is overwritten by the next refusal that maps to it, so the window ages with no timer and no sweep.
+        private readonly long[] window;
+        private readonly int windowShift;
         private long size;
         private int resetting;
         private long resets;
 
-        /// <summary>A sketch of at most <paramref name="bytes"/> (rounded down to a power of two words, at least one).</summary>
-        public ReadCacheFrequencySketch(long bytes)
+        /// <summary>A sketch of at most <paramref name="bytes"/> (rounded down to a power of two words, at least one), and its window of a
+        /// quarter as many words; <paramref name="window"/> false keeps no window (plain TinyLFU, the arm a gate measures against).</summary>
+        public ReadCacheFrequencySketch(long bytes, bool window = true)
         {
             var words = (long)BitOperations.RoundUpToPowerOf2((ulong)Math.Max(8, bytes) / 8 + 1) >> 1;
             words = Math.Clamp(words, 1, 1L << 30);
             table = new long[words];
             indexShift = 64 - BitOperations.Log2((ulong)words);
+            var windowWords = window ? Math.Max(1, words >> 2) : 0;
+            this.window = new long[windowWords];
+            windowShift = windowWords == 0 ? 0 : 64 - BitOperations.Log2((ulong)windowWords);
             SampleSize = 10 * words;   // the paper's W: ten increments a word (one word ~ one cached record at the band's sizing)
         }
 
         /// <summary>The bytes this sketch holds, fixed for its life.</summary>
-        public long Bytes => (long)table.Length * sizeof(long);
+        public long Bytes => ((long)table.Length + window.Length) * sizeof(long);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int WindowSlot(long hash) => windowShift == 64 ? 0 : (int)(((ulong)hash * 0x9E3779B97F4A7C15UL) >> windowShift);
+
+        // 0 marks an empty slot, so a key whose hash is 0 is remembered as 1 (a collision costs one admission, never a wrong read)
+        private static long WindowMark(long hash) => hash == 0 ? 1 : hash;
+
+        /// <summary>Remembers a key the cache just refused, so its next ask while the slot still names it is admitted by recency.</summary>
+        public void NoteRefused(long hash)
+        {
+            if (window.Length != 0)
+                Volatile.Write(ref window[WindowSlot(hash)], WindowMark(hash));
+        }
+
+        /// <summary>Whether the key was refused recently and its slot still names it; a true takes the slot, so one refusal admits once.</summary>
+        public bool TakeRecentlyRefused(long hash)
+        {
+            if (window.Length == 0)
+                return false;
+            ref var slot = ref window[WindowSlot(hash)];
+            var mark = WindowMark(hash);
+            return Volatile.Read(ref slot) == mark && Interlocked.CompareExchange(ref slot, 0, mark) == mark;
+        }
 
         /// <summary>Increments between two halvings of every counter.</summary>
         public long SampleSize { get; }
@@ -124,7 +159,10 @@ namespace Tsavorite.core
         /// <summary>The read cache's admission (TinyLFU over its FIFO log); null admits every copy, the FIFO it was.</summary>
         ReadCacheFrequencySketch readCacheAdmission;
 
-        long readCacheAdmitsRoom, readCacheAdmitsBeat, readCacheAdmitsRefused, readCacheAdmitsNoVictim, readCacheVictimCursor;
+        long readCacheAdmitsRoom, readCacheAdmitsBeat, readCacheAdmitsRefused, readCacheAdmitsNoVictim, readCacheAdmitsWindow, readCacheVictimCursor;
+
+        /// <summary>Copies admitted by the window: refused once, asked again while the window still named them (W-TinyLFU's recency arm).</summary>
+        public long ReadCacheAdmitsWindow => Interlocked.Read(ref readCacheAdmitsWindow);
 
         /// <summary>The read cache admits a device or cold copy only while it has room or the copy's frequency beats a victim's at its head by more than one read
         /// (the record the next page turn evicts). A hit is counted in the sketch; a second chance is a hit and is never refused. The sketch's
@@ -161,6 +199,11 @@ namespace Tsavorite.core
                 _ = Interlocked.Increment(ref readCacheAdmitsRoom);
                 return true;
             }
+            if (sketch.TakeRecentlyRefused(keyHash))
+            {
+                _ = Interlocked.Increment(ref readCacheAdmitsWindow);
+                return true;
+            }
             if (!TryReadCacheVictim(head, out var victimHash))
             {
                 _ = Interlocked.Increment(ref readCacheAdmitsNoVictim);
@@ -174,6 +217,7 @@ namespace Tsavorite.core
                 return true;
             }
             _ = Interlocked.Increment(ref readCacheAdmitsRefused);
+            sketch.NoteRefused(keyHash);
             return false;
         }
 
