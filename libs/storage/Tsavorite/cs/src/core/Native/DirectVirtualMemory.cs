@@ -108,6 +108,19 @@ namespace Tsavorite.core
             // small pages). A 2 MB alignment still satisfies any sector alignment (which is <= 2 MB). Gated on Linux
             // specifically (not merely non-Windows): MADV_HUGEPAGE is a Linux advice, and on macOS the 2 MB
             // over-alignment would only waste address space for no benefit.
+            // A browser page has one linear memory and no OS mapping call (no libc to import, no VirtualAlloc): the region comes from the
+            // runtime's aligned allocator and is zeroed here, since that memory is not demand-zero. Linear memory never shrinks, so a freed
+            // region is reused by the next allocation rather than returned to an OS.
+            if (OperatingSystem.IsBrowser())
+            {
+                var page = (nint)NativeMemory.AlignedAlloc((nuint)size, (nuint)alignment);
+                if (page == 0)
+                    throw new OutOfMemoryException($"the page's aligned allocation of {size} bytes failed");
+                NativeMemory.Clear((void*)page, (nuint)size);
+                NativeMemoryTracker.Add(size);
+                return new DirectVmBlock(page, page, size);
+            }
+
             var useHugePages = OperatingSystem.IsLinux() && size >= HugePageSize;
             long effectiveAlignment = useHugePages && alignment < HugePageSize ? HugePageSize : alignment;
 
@@ -148,6 +161,8 @@ namespace Tsavorite.core
         {
             if (length <= 0 || alignedOffset < 0 || alignedOffset >= length)
                 throw new ArgumentOutOfRangeException(nameof(length));
+            if (OperatingSystem.IsBrowser())
+                throw new PlatformNotSupportedException("a browser page maps no file: the index image is read, not mapped copy-on-write");
             nint basePtr;
             if (OperatingSystem.IsWindows())
             {
@@ -179,6 +194,12 @@ namespace Tsavorite.core
             // Release the mapping FIRST, then decrement the tracked native bytes only on success. Subtracting
             // before the OS call (or ignoring its result) would under-report resident native memory if the free
             // failed, corrupting the heap-size tracker; a failed free leaves the region mapped and still counted.
+            if (OperatingSystem.IsBrowser())
+            {
+                NativeMemory.AlignedFree((void*)block.BasePtr);
+                NativeMemoryTracker.Subtract(block.ReservedLength);
+                return;
+            }
             bool freed = OperatingSystem.IsWindows()
                 ? (block.FileView ? UnmapViewOfFile(block.BasePtr) : VirtualFree(block.BasePtr, 0, MEM_RELEASE))
                 : munmap(block.BasePtr, (nuint)block.ReservedLength) == 0;
