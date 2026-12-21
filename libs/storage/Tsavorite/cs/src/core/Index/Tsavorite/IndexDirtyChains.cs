@@ -223,7 +223,7 @@ namespace Tsavorite.core
         /// <summary>Refreshes this thread's epoch between two chains, then refuses to read on if a table swap or an overflow barrier began:
         /// those run at the grow barrier, which only waits for sessions that see its phase, so a take that let it start must stop reading the
         /// table now. The next take is whole (the image's table is forgotten), and this one fails as a take that threw always did.</summary>
-        void StillTheTableAfterRefresh(int version, HashBucket* tableAligned)
+        unsafe void StillTheTableAfterRefresh(int version, HashBucket* tableAligned)
         {
             epoch.ProtectAndDrain();
             var phase = stateMachineDriver.SystemState.Phase;
