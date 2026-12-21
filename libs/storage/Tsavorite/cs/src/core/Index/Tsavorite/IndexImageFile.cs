@@ -205,24 +205,39 @@ namespace Tsavorite.core
             }
         }
 
-        void Apply(ReadOnlySpan<byte> applied, bool half = false)
+        // rg 12-21 (mesh broker): a partial take patched its buckets in through the FileStream, one seek and so one write a bucket wherever two
+        // were not adjacent: millions of 64 B writes, minutes in Apply, and a stop that timed out and killed the broker mid-take (15:32Z). The
+        // patch is now copied into a writable map of the image (a memcpy a bucket; the OS writes back each dirty page once) and flushed once.
+        // The live table maps the same file copy-on-write, and every view of one file sees the same pages, as a WriteFile's did.
+        unsafe void Apply(ReadOnlySpan<byte> applied, bool half = false)
         {
             var count = applied.Length / EntryBytes;
-            // in offset order, so adjacent buckets fill one buffered write instead of one write each
-            var order = System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Rent(count);
-            try
+            if (count == 0) return;
+            long end = 0;
+            for (var i = 0; i < count; i++) end = Math.Max(end, (long)BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)));
+            end += HeaderBytes + BucketBytes;
+            image.Flush();   // the stream's buffered bytes reach the file before the map reads it
+            if (image.Length < end) image.SetLength(end);
+            using (var map = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(image, null, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite,
+                       HandleInheritability.None, leaveOpen: true))
+            using (var view = map.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.ReadWrite))
             {
-                for (var i = 0; i < count; i++) order[i] = (BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)), i);
-                Array.Sort(order, 0, count);
-                for (var i = 0; i < count; i++)
+                byte* at = null;
+                view.SafeMemoryMappedViewHandle.AcquirePointer(ref at);
+                try
                 {
-                    var at = applied.Slice(order[i].At * EntryBytes, EntryBytes);
-                    SeekImage(HeaderBytes + (long)order[i].Offset);
-                    image.Write(at[8..]);
-                    if (half && i == count / 2) { image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                    at += view.PointerOffset;
+                    for (var i = 0; i < count; i++)
+                    {
+                        var entry = applied.Slice(i * EntryBytes, EntryBytes);
+                        var offset = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(entry);
+                        entry[8..].CopyTo(new Span<byte>(at + offset, BucketBytes));
+                        if (half && i == count / 2) { view.Flush(); image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                    }
+                    view.Flush();
                 }
+                finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
             }
-            finally { System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Return(order); }
             image.Flush(flushToDisk: true);
         }
 
