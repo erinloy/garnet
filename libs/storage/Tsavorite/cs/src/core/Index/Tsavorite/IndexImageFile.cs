@@ -32,7 +32,14 @@ namespace Tsavorite.core
         const ulong HeaderMagic = 0x3147_4D49_5844_4E49, RedoMagic = 0x3147_4D49_4F44_4552;   // "INDXIMG1", "REDOIMG1"
         const int HeaderFields = 12;
 
-        readonly FileStream image, redo;
+        // rg 12-21 (plan:unit/a-kill-during-an-index-image-take-opens-from-the-take-before-it): the image has two sides. A whole take
+        // wrote the one body in place after clearing its header, so a kill during it left no take, and the next open replayed the log
+        // from an index checkpoint hours old (mesh broker 18:03Z: 261,939 ms; 15:01Z: 88 GB). A whole take now writes the side that does
+        // not hold the current take and names itself only once it is whole and flushed: a kill at any instant opens from a whole take.
+        readonly FileStream[] sides = new FileStream[2];
+        readonly FileStream redo;
+        int side;            // the side that holds the current take (0 while the image holds none)
+        FileStream image;    // the side read or written now: the current side, or the other while a whole take is copied into it
         IndexImageHeader? current;
         long lastTake;
 
@@ -51,15 +58,17 @@ namespace Tsavorite.core
 
         IndexImageFile(string path)
         {
-            image = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+            sides[0] = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+            sides[1] = new FileStream(path + ".b", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+            image = sides[0];
             redo = new FileStream(path + ".redo", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.None);
         }
 
-        /// <summary>The take the image holds, or null when it holds none (never written, or a whole take was cut).</summary>
+        /// <summary>The take the image holds, or null when it holds none (never written, or its first whole take was cut).</summary>
         public IndexImageHeader? Current => current;
 
-        /// <summary>The image's path, whose table starts at <see cref="HeaderBytes"/>.</summary>
-        public string Path => image.Name;
+        /// <summary>The path of the side that holds the current take, whose table starts at <see cref="HeaderBytes"/>.</summary>
+        public string Path => sides[side].Name;
 
         /// <summary>Opens the image at <paramref name="path"/> and finishes the take its redo holds if the kill came after the redo was flushed.</summary>
         public static IndexImageFile Open(string path)
@@ -67,9 +76,14 @@ namespace Tsavorite.core
             var file = new IndexImageFile(path);
             try
             {
-                file.current = file.ReadHeader();
-                file.lastTake = file.current?.Take ?? 0;
+                var (a, b) = (ReadHeader(file.sides[0]), ReadHeader(file.sides[1]));
+                file.side = b is { } inB && (a is not { } inA || inB.Take > inA.Take) ? 1 : 0;   // the newer whole take, whichever side holds it
+                file.image = file.sides[file.side];
+                file.current = file.side == 1 ? b : a;
+                file.lastTake = Math.Max(a?.Take ?? 0, b?.Take ?? 0);
                 file.ApplyRedoIfNext();
+                // the other side holds an older take or a whole take a kill cut: its bytes are given back until the next whole take writes it
+                if (file.current is not null && file.sides[1 - file.side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
                 return file;
             }
             catch
@@ -108,7 +122,7 @@ namespace Tsavorite.core
                 store.MarkImageWhole();
                 throw;
             }
-            finally { FreeEntries(); }
+            finally { FreeEntries(); image = sides[side]; }   // a whole take that threw leaves the side it wrote unnamed
         }
 
         void FreeEntries()
@@ -121,10 +135,12 @@ namespace Tsavorite.core
         void IIndexImageSink.Begin(bool whole, long mainBuckets, ulong alignedMainBytes)
         {
             (this.whole, this.mainBuckets, this.alignedMainBytes) = (whole, mainBuckets, alignedMainBytes);
+            image = sides[side];
             if (!whole) return;
             redo.SetLength(0);   // a redo patches the take before it; none comes before a whole take
             redo.Flush(flushToDisk: true);
-            WriteSlots(null);    // from here the file names no take until the whole copy is written and flushed
+            if (current is not null) image = sides[1 - side];   // the take before it stays whole on its side until this one is named
+            WriteSlots(image, null);    // the side written names no take until the whole copy is written and flushed
         }
 
         void IIndexImageSink.Bucket(ulong offset, HashBucket* bucket)
@@ -153,7 +169,12 @@ namespace Tsavorite.core
             KillAt?.Invoke("whole-written");
             image.Flush(flushToDisk: true);
             KillAt?.Invoke("whole-flushed");
-            WriteSlots(header);
+            WriteSlots(image, header);
+            if (ReferenceEquals(image, sides[side])) return;
+            // one take on one side: the older gives its name up. A kill before this leaves two whole takes, and an open takes the newer.
+            KillAt?.Invoke("whole-named");
+            WriteSlots(sides[side], null);
+            side = 1 - side;
         }
 
         void WritePartial(IndexImageHeader header)
@@ -187,7 +208,7 @@ namespace Tsavorite.core
 
             Apply(entriesSpan, half: KillAt is not null);
             KillAt?.Invoke("applied");
-            WriteSlots(header);
+            WriteSlots(image, header);
         }
 
         /// <summary><see cref="Utility.HashBytes"/> of <paramref name="a"/> then <paramref name="b"/> as one span, with neither copied;
@@ -269,11 +290,11 @@ namespace Tsavorite.core
             var count = BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8));
             if (16 + HeaderFields * 8 + count * EntryBytes != body) return;
             Apply(record.AsSpan(16 + HeaderFields * 8, (int)count * EntryBytes));
-            WriteSlots(header);
+            WriteSlots(image, header);
             (current, lastTake) = (header, header.Take);
         }
 
-        IndexImageHeader? ReadHeader()
+        static IndexImageHeader? ReadHeader(FileStream image)
         {
             if (image.Length < HeaderBytes) return null;
             var slots = new byte[2 * SlotBytes];
@@ -292,8 +313,8 @@ namespace Tsavorite.core
             return best;
         }
 
-        /// <summary>Writes <paramref name="header"/> into the slot of its take's parity and flushes; null clears both slots.</summary>
-        void WriteSlots(IndexImageHeader? header)
+        /// <summary>Writes <paramref name="header"/> into the slot of its take's parity on that side and flushes; null clears both slots.</summary>
+        void WriteSlots(FileStream image, IndexImageHeader? header)
         {
             var slot = new byte[SlotBytes];
             if (header is not { } h)
@@ -302,7 +323,7 @@ namespace Tsavorite.core
                 image.Write(slot);
                 image.Write(slot);
                 image.Flush(flushToDisk: true);
-                current = null;
+                if (ReferenceEquals(image, sides[side])) current = null;   // the side that held the current take no longer names it
                 return;
             }
             BinaryPrimitives.WriteUInt64LittleEndian(slot, HeaderMagic);
@@ -343,7 +364,8 @@ namespace Tsavorite.core
 
         public void Dispose()
         {
-            image.Dispose();
+            sides[0].Dispose();
+            sides[1].Dispose();
             redo.Dispose();
             FreeEntries();
         }

@@ -23,7 +23,9 @@ namespace Tsavorite.test
     /// takes a whole image, is written to, and takes a partial one that is killed at one step. The image is then opened as a boot would
     /// open it. A kill before the redo is flushed must leave the take before it; a kill after must leave this take. Either way the file
     /// must equal, chain for chain, a whole copy of the table at that take, and its header must name that take. A whole take killed
-    /// mid-way must leave no take at all, never a mixed table.</para>
+    /// mid-way must leave the take before it, whole, never a mixed table and never no take (rg 12-21, mesh broker 18:03Z: a whole take
+    /// cleared the one body's header first, a deploy killed it, and the open replayed 75 GB from an index 2.4 h old); only the first
+    /// whole take a file ever holds, killed, leaves none.</para>
     /// </summary>
     [TestFixture]
     internal class AnIndexImageKilledMidTakeOpensAsATakeItHeldGateTests : TestBase
@@ -162,10 +164,46 @@ namespace Tsavorite.test
             ClassicAssert.Less(allocated, entries / 2, $"a partial take allocated {allocated:N0} B; its entries alone are over {entries:N0} B");
         }
 
+        /// <summary>A whole take after another take (as after a grow, or past its redo cap): killed before it is named, the image opens as the
+        /// take before it, equal to the whole copy of the table at that take; killed after, as itself. MUTANT (one body, its header cleared
+        /// first): killed before its name, the image holds no take.</summary>
         [Test]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
-        public void A_whole_take_killed_before_its_flush_opens_as_no_take([Values("whole-written", "whole-flushed")] string killAt)
+        public void A_whole_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself([Values("whole-written", "whole-flushed", "whole-named", "none")] string killAt)
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            var path = Path.Join(MethodTestDir, "ht.img");
+            Image before, after;
+            using (var file = IndexImageFile.Open(path))
+            {
+                Upsert(store, 0, Keys, 1);
+                _ = file.Take(store, store.Log.TailAddress, sector);
+                before = WholeNow(store, sector);
+                Upsert(store, 0, Keys / 3, 2);
+                Upsert(store, Keys, Keys / 3, 3);
+                store.MarkImageWhole();                 // as after a grow: the next take is whole
+                file.KillAt = step => { if (step == killAt) throw new Killed(step); };
+                if (killAt == "none") ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "CONTROL: the second take is whole");
+                else Assert.Throws<Killed>(() => file.Take(store, store.Log.TailAddress, sector));
+                after = WholeNow(store, sector);
+            }
+            using var reopened = IndexImageFile.Open(path);
+            var named = killAt is "whole-named" or "none";
+            ClassicAssert.IsTrue(reopened.Current.HasValue, $"killed at {killAt}: the image holds no take. A whole take cut short must leave the take before it");
+            ClassicAssert.AreEqual(named ? 2 : 1, reopened.Current.Value.Take, $"killed at {killAt}: the take the image opened at");
+            var differ = FileDifferences(reopened, named ? after : before);
+            ClassicAssert.AreEqual(0, differ.Count, $"killed at {killAt}: chains that differ from the whole copy of that take (a mixed table): " + string.Join("; ", differ));
+        }
+
+        /// <summary>The first whole take a file ever holds has no take before it: killed, the image holds none, never a mixed table.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_first_whole_take_killed_before_its_flush_opens_as_no_take([Values("whole-written", "whole-flushed")] string killAt)
         {
             using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
             using var store = Open(device);
@@ -175,14 +213,45 @@ namespace Tsavorite.test
             using (var file = IndexImageFile.Open(path))
             {
                 Upsert(store, 0, Keys, 1);
-                _ = file.Take(store, store.Log.TailAddress, sector);
-                Upsert(store, 0, Keys / 3, 2);
-                store.MarkImageWhole();                 // as after a grow: the next take is whole
                 file.KillAt = step => { if (step == killAt) throw new Killed(step); };
                 Assert.Throws<Killed>(() => file.Take(store, store.Log.TailAddress, sector));
             }
             using var reopened = IndexImageFile.Open(path);
-            ClassicAssert.IsFalse(reopened.Current.HasValue, $"killed at {killAt}: a whole take cut short must leave no take, not a mixed table");
+            ClassicAssert.IsFalse(reopened.Current.HasValue, $"killed at {killAt}: a first whole take cut short must leave no take, not a mixed table");
+        }
+
+        /// <summary>Whole takes alternate sides, and partial takes patch the side that holds the current take: after whole, partial, whole,
+        /// partial, the image opens at the last take and equals the whole copy of the table, and the side that lost is given back.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void Takes_across_both_sides_open_at_the_last_take_and_equal_a_whole_copy()
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            var path = Path.Join(MethodTestDir, "ht.img");
+            Image last;
+            using (var file = IndexImageFile.Open(path))
+            {
+                Upsert(store, 0, Keys, 1);
+                ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 1 is whole");
+                Upsert(store, 0, Keys / 3, 2);
+                ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "take 2 patches it");
+                Upsert(store, Keys, Keys / 3, 3);
+                store.MarkImageWhole();
+                ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 3 is whole, on the other side");
+                StringAssert.EndsWith(".b", file.Path, "CONTROL: the second whole take was written to the other side");
+                Upsert(store, 0, Keys / 5, 4);
+                ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "take 4 patches the side take 3 wrote");
+                last = WholeNow(store, sector);
+            }
+            using var reopened = IndexImageFile.Open(path);
+            ClassicAssert.AreEqual(4, reopened.Current!.Value.Take, "the image opens at its last take");
+            var differ = FileDifferences(reopened, last);
+            ClassicAssert.AreEqual(0, differ.Count, "chains that differ from the whole copy at the last take: " + string.Join("; ", differ));
+            ClassicAssert.AreEqual(0, new FileInfo(path).Length, "the side that lost (the first whole take's) gave its bytes back at the open");
         }
     }
 }
