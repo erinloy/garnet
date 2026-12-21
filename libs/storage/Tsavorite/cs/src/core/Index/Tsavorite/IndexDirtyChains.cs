@@ -21,7 +21,7 @@ namespace Tsavorite.core
 
     /// <summary>The census of one <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.CopyDirtyChains"/>: whether it copied every chain,
     /// how many chains and buckets it copied, and the clean census of what it copied.</summary>
-    public readonly record struct DirtyChainsCopy(bool Whole, long Chains, long Buckets, CleanIndexCheckpointCensus Census);
+    public readonly record struct DirtyChainsCopy(bool Whole, long Chains, long Buckets, CleanIndexCheckpointCensus Census, bool Deferred = false);
 
     public partial class TsavoriteBase
     {
@@ -95,7 +95,11 @@ namespace Tsavorite.core
         {
             if (IndexImage is not { } image) return;
             if (IndexImageDefersWholeTake && IndexImageTakeIsWhole()) { IndexImageWholeTakesDeferred++; return; }
-            lock (image) LastIndexImageTake = image.Take(this, Log.TailAddress, sectorSize);
+            lock (image)
+            {
+                var copy = image.Take(this, Log.TailAddress, sectorSize);
+                if (copy.Deferred) IndexImageWholeTakesDeferred++; else LastIndexImageTake = copy;
+            }
         }
 
         /// <summary>
@@ -153,6 +157,11 @@ namespace Tsavorite.core
                         }
                     }
                 }
+                // rg 12-21 (mesh broker 17:58Z): a stop's last take counted past its redo cap, so it was whole: it cleared the image's header and
+                // began a 7 GB write inside the stop's 90 s, was killed, and the next open found "the image holds no take" and replayed 75 GB
+                // from an index 2.4 h old (262 s). The deferral (echo #144441) saw only a whole take the table's identity makes. A take the
+                // count makes whole under a deadline is not begun either: no mark is taken, the image keeps its last take.
+                if (whole && IndexImageDefersWholeTake) return new(true, 0, 0, default, Deferred: true);
                 sink.Begin(whole, table.size, alignedMainBytes);
                 var fix = CheckpointFix(clean: true);
                 BeginCleanCheckpoint(armed: true);

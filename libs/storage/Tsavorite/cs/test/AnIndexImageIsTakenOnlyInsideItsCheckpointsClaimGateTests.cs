@@ -99,5 +99,53 @@ namespace Tsavorite.test
             ClassicAssert.IsFalse(store.LastIndexImageTake.Whole, "a dirty take still runs under a deadline");
             ClassicAssert.AreEqual(1, store.IndexImageWholeTakesDeferred, "only the whole take was deferred");
         }
+
+        /// <summary>rg 12-21 (mesh broker 17:58Z): a stop's last take counted past its redo cap and was whole: it cleared the image's header, began
+        /// a 7 GB write inside the stop's 90 s and was killed, and the next open replayed 75 GB from an index 2.4 h old. A take its count makes
+        /// whole (here: past its share of a 64-bucket table) is deferred under a deadline as one the table's identity makes whole is, and the
+        /// image keeps the take it held. MUTANT (only identity defers): the deadline's checkpoint takes the table whole.</summary>
+        [Test]
+        public void A_deadline_defers_a_take_its_count_makes_whole_and_the_image_keeps_its_take()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = 1L << 12, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 16, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImageWholeShareFloor = 4;
+            store.IndexImage = IndexImageFile.Open(Path.Join(MethodTestDir, "index.img"));
+            using var s = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
+            void Write(int from, int count)
+            {
+                for (var i = from; i < from + count; i++)
+                {
+                    var k = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                    var v = new ValueStruct { vfield1 = i, vfield2 = i };
+                    _ = s.BasicContext.Upsert(k, SpanByte.FromPinnedVariable(ref v), Empty.Default);
+                }
+            }
+            bool Checkpoint() => store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).GetAwaiter().GetResult().success;
+
+            ClassicAssert.IsTrue(Checkpoint(), "premise: the first checkpoint lands");
+            ClassicAssert.IsTrue(store.LastIndexImageTake.Whole, "CONTROL: the first take is whole");
+            Write(0, 1);
+            ClassicAssert.IsTrue(Checkpoint());
+            ClassicAssert.IsFalse(store.LastIndexImageTake.Whole, "CONTROL: one write marks one chain, under the share: a partial take");
+            var held = store.IndexImage.Current!.Value.Take;
+
+            Write(1_000, 600);   // most of the 64 chains: past a sixteenth of the table
+            store.IndexImageDefersWholeTake = true;
+            ClassicAssert.IsTrue(Checkpoint(), "the deadline's checkpoint lands without its take");
+            ClassicAssert.AreEqual(1, store.IndexImageWholeTakesDeferred, "the take its count made whole was deferred, and counted");
+            ClassicAssert.IsFalse(store.LastIndexImageTake.Whole, "no whole take ran under the deadline. MUTANT (only identity defers): whole");
+            ClassicAssert.AreEqual(held, store.IndexImage.Current!.Value.Take, "the image keeps the take it held: a kill here opens from it");
+
+            store.IndexImageDefersWholeTake = false;
+            ClassicAssert.IsTrue(Checkpoint());
+            ClassicAssert.IsTrue(store.LastIndexImageTake.Whole, "CONTROL: the marks were kept, so with no deadline the same take runs, whole");
+            ClassicAssert.Greater(store.IndexImage.Current!.Value.Take, held, "and the image names it");
+        }
     }
 }

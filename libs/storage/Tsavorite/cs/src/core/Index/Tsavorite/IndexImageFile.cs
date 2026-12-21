@@ -94,6 +94,7 @@ namespace Tsavorite.core
             try
             {
                 var copy = store.CopyDirtyChains(this, sectorSize);
+                if (copy.Deferred) return copy;   // nothing was begun: the image keeps its last take, the table its marks
                 var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
                 if (copy.Whole) WriteWhole(header);
                 else WritePartial(header);
