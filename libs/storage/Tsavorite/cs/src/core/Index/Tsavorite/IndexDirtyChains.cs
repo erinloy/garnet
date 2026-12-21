@@ -129,11 +129,28 @@ namespace Tsavorite.core
                 // a partial take whose redo (72 B a marked chain, more for its overflow buckets) would pass IndexImageMaxRedoBytes is taken
                 // whole: a redo is one span and is read back as one array (SPARK 12-10: 4 checkpoints in a row threw OverflowException at
                 // entryCount * EntryBytes past int, so its store could not persist)
+                // rg 12-21 (mesh broker): a redo holds one entry per BUCKET, and a marked chain is its main bucket and every overflow bucket after
+                // it. Counting chains let a take of 262,144 main buckets over 23M overflow ones go partial, reach the cap at 29,826,104 entries,
+                // throw (after growing a 2 GB entries buffer), fail the checkpoint and the log budget pass with it, and repeat at every partial take
+                // (12:02, 12:06, 12:12Z). So the marked chains' buckets are counted (a walk of their links, which the copy walks anyway), and a
+                // take whose redo would pass the cap, or would copy more than half the table's buckets, is whole.
                 if (!whole)
                 {
+                    var cap = IndexImageMaxRedoBytes / IndexImageFile.EntryBytes;
+                    var half = (table.size + overflowBucketsAllocator.GetMaxValidAddress()) / 2;
                     long marked = 0;
-                    for (var w = 0; w < dirty.Length; w++) marked += BitOperations.PopCount((ulong)Volatile.Read(ref dirty[w]));
-                    whole = marked * IndexImageFile.EntryBytes > IndexImageMaxRedoBytes;
+                    for (var w = 0; w < dirty.Length && !whole; w++)
+                    {
+                        var bits = (ulong)Volatile.Read(ref dirty[w]);
+                        while (bits != 0 && !whole)
+                        {
+                            var j = ((long)w << 6) + BitOperations.TrailingZeroCount(bits);
+                            bits &= bits - 1;
+                            if (j >= table.size) continue;
+                            marked += ChainBuckets(table.tableAligned, j);
+                            whole = marked > cap || marked > half;
+                        }
+                    }
                 }
                 sink.Begin(whole, table.size, alignedMainBytes);
                 var fix = CheckpointFix(clean: true);
@@ -190,6 +207,18 @@ namespace Tsavorite.core
             finally
             {
                 if (protect) epoch.Suspend();
+            }
+        }
+
+        /// <summary>How many buckets chain <paramref name="j"/> holds: its main bucket and each overflow bucket its links reach.</summary>
+        unsafe long ChainBuckets(HashBucket* table, long j)
+        {
+            var live = table + j;
+            for (long n = 1; ; n++)
+            {
+                var next = live->bucket_entries[Constants.kOverflowBucketIndex] & (long)LogAddress.kAddressBitMask;
+                if (next == 0) return n;
+                live = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(next);
             }
         }
 

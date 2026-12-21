@@ -75,5 +75,49 @@ namespace Tsavorite.test
             var differ = AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Differences(kept, whole);
             ClassicAssert.AreEqual(0, differ.Count, "chains stale in the kept image: " + string.Join("; ", differ.GetRange(0, System.Math.Min(5, differ.Count))));
         }
+
+        /// <summary>rg 12-21 (mesh broker): a redo holds one entry per BUCKET, and a chain is its main bucket and all its overflow. The broker's
+        /// table of 262,144 main buckets over 23M overflow ones went partial on a chain count, reached the hard cap at 29,826,104 entries and
+        /// threw at every partial take (12:02, 12:06, 12:12Z), failing each checkpoint and log budget pass. Here 16 main buckets hold ~40
+        /// buckets a chain: 4 writes mark at most 4 chains (288 B by chains, under a 100-entry cap) but ~160 buckets, so the take is whole.
+        /// MUTANT (chains counted): partial.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_whose_few_marked_chains_hold_more_buckets_than_its_cap_is_whole()
+        {
+            const int Main = 16;
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "chains.log"));
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = Main * 64L, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 20, SegmentSize = 1L << 22, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImageMaxRedoBytes = 100 * IndexImageFile.EntryBytes;
+            var sector = (int)device.SectorSize;
+            using var s = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
+            void Write(int from, int count)
+            {
+                for (var i = from; i < from + count; i++)
+                {
+                    var k = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                    var v = new ValueStruct { vfield1 = i, vfield2 = i };
+                    _ = s.BasicContext.Upsert(k, SpanByte.FromPinnedVariable(ref v), Empty.Default);
+                }
+            }
+
+            Write(0, Main * 7 * 40);   // ~40 buckets a chain
+            var kept = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            ClassicAssert.IsTrue(store.CopyDirtyChains(kept, sector).Whole, "the first take after arming copies every chain");
+
+            Write(100_000, 4);
+            var few = store.CopyDirtyChains(kept, sector);
+            ClassicAssert.IsTrue(few.Whole, $"4 writes marked at most 4 chains, but their ~{few.Buckets:N0} buckets pass a 100-entry redo: the take must be whole");
+
+            var whole = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            store.MarkImageWhole();
+            _ = store.CopyDirtyChains(whole, sector);
+            ClassicAssert.AreEqual(0, AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Differences(kept, whole).Count, "the kept image equals a whole copy");
+        }
     }
 }
