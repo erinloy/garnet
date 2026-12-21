@@ -159,11 +159,8 @@ namespace Tsavorite.core
                 if (whole)
                 {
                     for (var w = 0; w < dirty.Length; w++) _ = Interlocked.Exchange(ref dirty[w], 0);
-                    for (long j = 0; j < table.size; j++)
-                    {
-                        buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink);
-                        if ((++chains & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table.tableAligned);
-                    }
+                    buckets = CopyWholeInAddressOrder(table.tableAligned, table.size, alignedMainBytes, fix, sink, version, protect);
+                    chains = table.size;
                     (imageVersion, imageSize, imageTable) = (version, table.size, (nint)table.tableAligned);
                 }
                 else
@@ -231,6 +228,55 @@ namespace Tsavorite.core
                 return;
             imageVersion = -1;
             throw new TsavoriteException($"an index image take stopped between chains: the table began to change under it (phase {phase}); the next take is whole");
+        }
+
+        // rg 12-21 (mesh broker): a whole take walked chain by chain, its main bucket then each overflow bucket at its allocation address, so the
+        // image's position jumped between the main table and the overflow region at nearly every bucket, and each jump flushed the file's write
+        // buffer: ~56M buckets became tens of millions of 64 B writes, a 429 s checkpoint, the store disk at 100 %. A whole take now writes the
+        // main table in order, marking the overflow buckets its chains reach, then the marked overflow buckets in address order: two sequential
+        // runs. A link to a bucket allocated after the take began (past the allocator's count when it started) or not reached is cut in the copy:
+        // only an insert since the take began fills such a bucket, the log replay paired with every take re-inserts it, and its write marked the
+        // chain for the next take.
+        unsafe long CopyWholeInAddressOrder(HashBucket* table, long size, ulong alignedMainBytes, FixCheckpointBuckets fix, IIndexImageSink sink, int version, bool protect)
+        {
+            const long Mask = (long)LogAddress.kAddressBitMask;
+            long max = overflowBucketsAllocator.GetMaxValidAddress();
+            var reached = new ulong[(max >> 6) + 1];
+            HashBucket copy = default;
+            long buckets = 0;
+            for (long j = 0; j < size; j++)
+            {
+                var live = table + j;
+                copy = *live;
+                fix(&copy, live, 1);
+                var next = copy.bucket_entries[Constants.kOverflowBucketIndex] & Mask;
+                if (next >= max) copy.bucket_entries[Constants.kOverflowBucketIndex] &= ~Mask;
+                sink.Bucket((ulong)j * (ulong)sizeof(HashBucket), &copy);
+                buckets++;
+                while (next != 0 && next < max)
+                {
+                    reached[next >> 6] |= 1UL << (int)(next & 63);
+                    next = ((HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(next))->bucket_entries[Constants.kOverflowBucketIndex] & Mask;
+                }
+                if (((j + 1) & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table);
+            }
+            long seen = 0;
+            for (long w = 0; w < reached.Length; w++)
+            {
+                for (var bits = reached[w]; bits != 0; bits &= bits - 1)
+                {
+                    var a = (w << 6) + BitOperations.TrailingZeroCount(bits);
+                    var live = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(a);
+                    copy = *live;
+                    fix(&copy, live, 1);
+                    var link = copy.bucket_entries[Constants.kOverflowBucketIndex] & Mask;
+                    if (link != 0 && (link >= max || (reached[link >> 6] & (1UL << (int)(link & 63))) == 0)) copy.bucket_entries[Constants.kOverflowBucketIndex] &= ~Mask;
+                    sink.Bucket(alignedMainBytes + (ulong)a * (ulong)sizeof(HashBucket), &copy);
+                    buckets++;
+                    if ((++seen & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table);
+                }
+            }
+            return buckets;
         }
 
         /// <summary>How many buckets chain <paramref name="j"/> holds: its main bucket and each overflow bucket its links reach.</summary>
