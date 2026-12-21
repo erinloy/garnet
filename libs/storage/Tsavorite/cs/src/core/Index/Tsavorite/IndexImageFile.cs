@@ -211,18 +211,26 @@ namespace Tsavorite.core
         internal void PairWith(long logFinal)
         {
             IndexImageHeader?[] named = [ReadHeader(sides[0]), ReadHeader(sides[1])];
+            PastTheLog = null;
             for (var i = 0; i < 2; i++)
-                if (named[i] is { } past && past.FinalAddress > logFinal) { WriteSlots(sides[i], null); named[i] = null; TakesPastTheLog++; }
+                if (named[i] is { } past && past.FinalAddress > logFinal) { WriteSlots(sides[i], null); (named[i], PastTheLog) = (null, past); TakesPastTheLog++; }
             var newer = named[1] is { } inB && (named[0] is not { } inA || inB.Take > inA.Take) ? 1 : 0;
             var stands = named[newer] is not null ? newer : named[1 - newer] is not null ? 1 - newer : -1;
             (side, current) = stands < 0 ? (0, null) : (stands, named[stands]);
             image = sides[side];
             if (stands >= 0 && sides[1 - side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
-            if (!(stands >= 0 && ApplyRedoIfNext(logFinal)) && redo.Length > 0) { redo.SetLength(0); redo.Flush(flushToDisk: true); }
+            // the redo of the take that stands, or of one before it, is inert (no take is ever numbered twice) and is left as it is: an
+            // open that changes nothing writes nothing. Any other redo is of a take this history does not hold, and goes
+            if (redo.Length > 0 && (stands < 0 || RedoAt(logFinal) == Redo.Dead)) { redo.SetLength(0); redo.Flush(flushToDisk: true); }
         }
 
         /// <summary>Takes that gave their name up at an open because they ended past the log it recovered.</summary>
         public long TakesPastTheLog { get; private set; }
+
+        /// <summary>The take the last <see cref="PairWith"/> un-named for ending past its log, for the refusal's reason; else null.</summary>
+        public IndexImageHeader? PastTheLog { get; private set; }
+
+        enum Redo { Applied, Inert, Dead }
 
         void FreeEntries()
         {
@@ -366,25 +374,26 @@ namespace Tsavorite.core
         // write ops/s at 150-300 B). Only a real move seeks.
         void SeekImage(long to) { if (image.Position != to) image.Position = to; }
 
-        /// <summary>Applies the redo when it is whole, is the take after the image's, and ends at or below <paramref name="logFinal"/>;
-        /// false for any other redo, which the caller gives back.</summary>
-        bool ApplyRedoIfNext(long logFinal)
+        /// <summary>The redo against the take that stands: applied when it is whole, the take after it, and ends at or below
+        /// <paramref name="logFinal"/>; inert when it is that take's own or an earlier one's (already in the image); dead otherwise (torn,
+        /// of another table, past the log, or of a take this side never reached).</summary>
+        Redo RedoAt(long logFinal)
         {
-            if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return false;
+            if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return Redo.Dead;
             var record = new byte[redo.Length];
             redo.Position = 0;
             redo.ReadExactly(record);
             var body = record.Length - 8;
-            if (BinaryPrimitives.ReadUInt64LittleEndian(record) != RedoMagic) return false;
-            if (BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(body)) != Utility.HashBytes(record.AsSpan(0, body))) return false;   // torn
+            if (BinaryPrimitives.ReadUInt64LittleEndian(record) != RedoMagic) return Redo.Dead;
+            if (BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(body)) != Utility.HashBytes(record.AsSpan(0, body))) return Redo.Dead;   // torn
             var header = ReadHeaderFields(record.AsSpan(8));
-            if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets) return false;   // already applied, or of another table
+            if (header.Take <= now.Take) return Redo.Inert;
             var count = BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8));
-            if (16 + HeaderFields * 8 + count * EntryBytes != body || header.FinalAddress > logFinal) return false;
+            if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets || 16 + HeaderFields * 8 + count * EntryBytes != body || header.FinalAddress > logFinal) return Redo.Dead;
             Apply(record.AsSpan(16 + HeaderFields * 8, (int)count * EntryBytes));
             WriteSlots(image, header);
             (current, lastTake) = (header, header.Take);
-            return true;
+            return Redo.Applied;
         }
 
         static IndexImageHeader? ReadHeader(FileStream image)

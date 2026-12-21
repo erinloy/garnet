@@ -25,7 +25,10 @@ namespace Tsavorite.core
             if (IndexImage is null) return null;
             IndexImage.PairWith(log.info.finalLogicalAddress);   // the newest take this log covers stands; a take or redo past it is given back
             string why = null;
-            if (IndexImage.Current is not { } h) why = "the image holds no take";
+            if (IndexImage.Current is not { } h)
+                why = IndexImage.PastTheLog is { } past
+                    ? $"the take ends at {past.FinalAddress}, past the log checkpoint's final {log.info.finalLogicalAddress}; it gave its name up, and no other take stands"
+                    : "the image holds no take";
             else if (!useNativeHashIndex) why = "the hash index is not direct-VM (KVSettings.NativeHashIndex)";
             else if (h.FinalAddress <= 0) why = "the take names no final address (written before it was recorded)";
             else if (h.FinalAddress > log.info.finalLogicalAddress) why = $"the take ends at {h.FinalAddress}, past the log checkpoint's final {log.info.finalLogicalAddress}";
