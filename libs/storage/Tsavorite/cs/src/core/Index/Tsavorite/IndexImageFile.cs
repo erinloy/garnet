@@ -227,13 +227,21 @@ namespace Tsavorite.core
                 try
                 {
                     at += view.PointerOffset;
-                    for (var i = 0; i < count; i++)
+                    // in offset order: the pages fault in ascending, so the OS reads ahead and writes back runs, not one page a bucket
+                    var order = System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Rent(count);
+                    try
                     {
-                        var entry = applied.Slice(i * EntryBytes, EntryBytes);
-                        var offset = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(entry);
-                        entry[8..].CopyTo(new Span<byte>(at + offset, BucketBytes));
-                        if (half && i == count / 2) { view.Flush(); image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                        for (var o = 0; o < count; o++) order[o] = (BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(o * EntryBytes, 8)), o);
+                        Array.Sort(order, 0, count);
+                        for (var i = 0; i < count; i++)
+                        {
+                            var entry = applied.Slice(order[i].At * EntryBytes, EntryBytes);
+                            var offset = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(entry);
+                            entry[8..].CopyTo(new Span<byte>(at + offset, BucketBytes));
+                            if (half && i == count / 2) { view.Flush(); image.Flush(flushToDisk: true); KillAt?.Invoke("applied-half"); }
+                        }
                     }
+                    finally { System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Return(order); }
                     view.Flush();
                 }
                 finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
