@@ -137,7 +137,7 @@ namespace Tsavorite.core
                 if (!whole)
                 {
                     var cap = IndexImageMaxRedoBytes / IndexImageFile.EntryBytes;
-                    long marked = 0;
+                    long marked = 0, counted = 0;
                     for (var w = 0; w < dirty.Length && !whole; w++)
                     {
                         var bits = (ulong)Volatile.Read(ref dirty[w]);
@@ -148,6 +148,7 @@ namespace Tsavorite.core
                             if (j >= table.size) continue;
                             marked += ChainBuckets(table.tableAligned, j);
                             whole = marked > cap;
+                            if ((++counted & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table.tableAligned);
                         }
                     }
                 }
@@ -158,7 +159,11 @@ namespace Tsavorite.core
                 if (whole)
                 {
                     for (var w = 0; w < dirty.Length; w++) _ = Interlocked.Exchange(ref dirty[w], 0);
-                    for (long j = 0; j < table.size; j++) { buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink); chains++; }
+                    for (long j = 0; j < table.size; j++)
+                    {
+                        buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink);
+                        if ((++chains & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table.tableAligned);
+                    }
                     (imageVersion, imageSize, imageTable) = (version, table.size, (nint)table.tableAligned);
                 }
                 else
@@ -173,7 +178,7 @@ namespace Tsavorite.core
                             bits &= bits - 1;
                             if (j >= table.size) continue;
                             buckets += CopyChain(table.tableAligned, j, alignedMainBytes, fix, sink);
-                            chains++;
+                            if ((++chains & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table.tableAligned);
                         }
                     }
                 }
@@ -207,6 +212,25 @@ namespace Tsavorite.core
             {
                 if (protect) epoch.Suspend();
             }
+        }
+
+        // rg 12-21 (mesh broker): a whole take of 262,144 chains over ~23M overflow buckets (~1.5 GB) held one epoch protection for its whole
+        // write. Pages flushed meanwhile could not be freed (their release waits on every thread's epoch), so every writer parked in
+        // WaitToAllocate and the projection wedged within a minute of each boot. A take now refreshes its epoch every 1,024 chains: a chain
+        // is copied under protection, and nothing ties one chain's copy to the next (a write after a chain's copy marks it for the next take).
+        const long RefreshMask = 1023;
+
+        /// <summary>Refreshes this thread's epoch between two chains, then refuses to read on if a table swap or an overflow barrier began:
+        /// those run at the grow barrier, which only waits for sessions that see its phase, so a take that let it start must stop reading the
+        /// table now. The next take is whole (the image's table is forgotten), and this one fails as a take that threw always did.</summary>
+        void StillTheTableAfterRefresh(int version, HashBucket* tableAligned)
+        {
+            epoch.ProtectAndDrain();
+            var phase = stateMachineDriver.SystemState.Phase;
+            if (resizeInfo.version == version && state[version].tableAligned == tableAligned && phase != Phase.PREPARE_GROW && phase != Phase.IN_PROGRESS_GROW)
+                return;
+            imageVersion = -1;
+            throw new TsavoriteException($"an index image take stopped between chains: the table began to change under it (phase {phase}); the next take is whole");
         }
 
         /// <summary>How many buckets chain <paramref name="j"/> holds: its main bucket and each overflow bucket its links reach.</summary>
