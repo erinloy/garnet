@@ -137,6 +137,7 @@ namespace Tsavorite.core
                 if (!whole)
                 {
                     var cap = IndexImageMaxRedoBytes / IndexImageFile.EntryBytes;
+                    var share = IndexImageWholeShareFloor > 0 ? Math.Max(IndexImageWholeShareFloor, (table.size + overflowBucketsAllocator.GetMaxValidAddress()) / IndexImageWholeShareDivisor) : long.MaxValue;
                     long marked = 0, counted = 0;
                     for (var w = 0; w < dirty.Length && !whole; w++)
                     {
@@ -147,7 +148,7 @@ namespace Tsavorite.core
                             bits &= bits - 1;
                             if (j >= table.size) continue;
                             marked += ChainBuckets(table.tableAligned, j);
-                            whole = marked > cap;
+                            whole = marked > cap || marked > share;
                             if ((++counted & RefreshMask) == 0 && protect) StillTheTableAfterRefresh(version, table.tableAligned);
                         }
                     }
@@ -278,6 +279,15 @@ namespace Tsavorite.core
             }
             return buckets;
         }
+
+        // rg 12-21 (mesh broker 17:24Z, after a boot whose 3 GB replay marked millions of chains): a partial take patching millions of buckets
+        // scattered over a 5 GB image faults a page in from disk for nearly each one, even through a map, and held a checkpoint for minutes. Past
+        // a share of the table's buckets a whole take, two sequential runs, is the cheaper write. The floor keeps small tables partial.
+        /// <summary>A partial take of more marked buckets than this, and than the table's buckets over <see cref="IndexImageWholeShareDivisor"/>, is
+        /// taken whole; 0 turns the rule off.</summary>
+        public long IndexImageWholeShareFloor { get; set; } = 1L << 20;
+
+        internal const long IndexImageWholeShareDivisor = 16;
 
         /// <summary>How many buckets chain <paramref name="j"/> holds: its main bucket and each overflow bucket its links reach.</summary>
         unsafe long ChainBuckets(HashBucket* table, long j)

@@ -119,5 +119,47 @@ namespace Tsavorite.test
             _ = store.CopyDirtyChains(whole, sector);
             ClassicAssert.AreEqual(0, AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Differences(kept, whole).Count, "the kept image equals a whole copy");
         }
+
+        /// <summary>rg 12-21 (mesh broker 17:24Z): a partial take of millions of scattered buckets faulted a page in from disk for nearly each one and
+        /// held a checkpoint for minutes. Past a share of the table (here a floor of 32 buckets, and a sixteenth of the table), the take is whole:
+        /// 8 writes stay partial, writes marking most chains go whole under a redo cap they do not reach. MUTANT (no share rule): partial.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_marking_more_than_its_share_of_the_table_is_whole()
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "share.log"));
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new KVSettings { IndexSize = Chains * 64L, LogDevice = device, PageSize = 1L << 12, LogMemorySize = 1L << 20, SegmentSize = 1L << 22, CheckpointDir = MethodTestDir },
+                StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            store.TracksDirtyChains = true;
+            store.IndexImageWholeShareFloor = 32;
+            var sector = (int)device.SectorSize;
+            using var s = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
+            void Write(int from, int count)
+            {
+                for (var i = from; i < from + count; i++)
+                {
+                    var k = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                    var v = new ValueStruct { vfield1 = i, vfield2 = i };
+                    _ = s.BasicContext.Upsert(k, SpanByte.FromPinnedVariable(ref v), Empty.Default);
+                }
+            }
+
+            var kept = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            ClassicAssert.IsTrue(store.CopyDirtyChains(kept, sector).Whole, "the first take after arming copies every chain");
+            Write(0, 8);
+            var few = store.CopyDirtyChains(kept, sector);
+            ClassicAssert.IsFalse(few.Whole, $"CONTROL: 8 writes marked {few.Chains} chain(s), under the share: partial");
+            Write(1_000, Chains * 4);
+            var many = store.CopyDirtyChains(kept, sector);
+            ClassicAssert.IsTrue(many.Whole, $"{Chains * 4:N0} writes marked more buckets than a sixteenth of the table: the take must be whole, not a scattered patch");
+
+            var whole = new AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Image();
+            store.MarkImageWhole();
+            _ = store.CopyDirtyChains(whole, sector);
+            ClassicAssert.AreEqual(0, AnIndexImageKeptByItsDirtyChainsEqualsAWholeCopyGateTests.Differences(kept, whole).Count, "the kept image equals a whole copy");
+        }
     }
 }
