@@ -23,6 +23,7 @@ namespace Tsavorite.core
         {
             (LastRecoveryOpenedImage, LastImageRefusal, LastImageOverflowBytes) = (false, null, 0);
             if (IndexImage is null) return null;
+            IndexImage.PairWith(log.info.finalLogicalAddress);   // the newest take this log covers stands; a take or redo past it is given back
             string why = null;
             if (IndexImage.Current is not { } h) why = "the image holds no take";
             else if (!useNativeHashIndex) why = "the hash index is not direct-VM (KVSettings.NativeHashIndex)";

@@ -97,9 +97,33 @@ namespace Tsavorite.core
             if (IndexImageDefersWholeTake && IndexImageTakeIsWhole()) { IndexImageWholeTakesDeferred++; return; }
             lock (image)
             {
+                indexImageTakeCoveredBy = Guid.Empty;   // a new take is covered by no log checkpoint yet
                 var copy = image.Take(this, Log.TailAddress, sectorSize);
                 if (copy.Deferred) IndexImageWholeTakesDeferred++; else LastIndexImageTake = copy;
             }
+        }
+
+        /// <summary>Set by a caller that recovers to a point it records itself (a position naming the log checkpoint), later than this
+        /// store's own log checkpoint commit: the image's take then waits for that caller's <see cref="CommitIndexImage"/>. Unset, the
+        /// take is committed as the log checkpoint's metadata is, which is the point a recovery of the newest log checkpoint opens.</summary>
+        public bool IndexImageCommitIsTheCallers { get; set; }
+
+        Guid indexImageTakeCoveredBy;   // the newest log checkpoint whose metadata landed after the pending take was written down
+
+        void LogCheckpointLanded(Guid logToken)
+        {
+            if (IndexImage is not { } image) return;
+            lock (image) indexImageTakeCoveredBy = logToken;
+            if (!IndexImageCommitIsTheCallers) _ = CommitIndexImage(logToken);
+        }
+
+        /// <summary>Makes the image's pending take current (<see cref="IndexImageFile.Commit"/>), told that a recovery now opens the log
+        /// checkpoint <paramref name="durableLogToken"/>. Nothing happens, and false is answered, unless that checkpoint landed after
+        /// the pending take was written down: a take is never named ahead of the log a recovery would read.</summary>
+        public bool CommitIndexImage(Guid durableLogToken)
+        {
+            if (IndexImage is not { } image || durableLogToken == Guid.Empty) return false;
+            lock (image) return durableLogToken == indexImageTakeCoveredBy && image.Commit();
         }
 
         /// <summary>

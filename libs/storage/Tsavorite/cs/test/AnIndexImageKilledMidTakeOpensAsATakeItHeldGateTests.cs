@@ -88,11 +88,19 @@ namespace Tsavorite.test
         [TearDown]
         public void TearDown() => OnTearDown();
 
-        [Test]
+        // rg 12-21, mesh broker 19:16Z and 20:01Z: killed inside a checkpoint, the image held a take past the newest log checkpoint and
+        // both opens refused it (7.6 GB of ht.dat read, 0.84 then 2.82 GB replayed). A take is pending until its checkpoint lands.
+        [TestCase("none", true, 2)]
+        [TestCase("none", false, 1)]            // the mesh case: taken, and the kill came before its log checkpoint was durable
+        [TestCase("redo-torn", true, 1)]
+        [TestCase("redo-torn", false, 1)]
+        [TestCase("redo-flushed", true, 2)]     // its checkpoint landed and the kill came before the commit: the open finishes it
+        [TestCase("redo-flushed", false, 1)]
+        [TestCase("applied-half", true, 2)]     // killed inside the commit: the redo is applied again, whole
+        [TestCase("applied", true, 2)]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
-        public void A_partial_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself(
-            [Values("none", "redo-torn", "redo-flushed", "applied-half", "applied")] string killAt)
+        public void A_partial_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself(string killAt, bool landed, int opensAs)
         {
             using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
             using var store = Open(device);
@@ -101,11 +109,14 @@ namespace Tsavorite.test
             var path = Path.Join(MethodTestDir, "ht.img");
 
             Image before, after;
+            long firstEnds;
             using (var file = IndexImageFile.Open(path))
             {
                 Upsert(store, 0, Keys, 1);
                 var first = file.Take(store, store.Log.TailAddress, sector);
                 ClassicAssert.IsTrue(first.Whole, "the first take into an empty file is whole");
+                ClassicAssert.IsTrue(file.Commit(), "its log checkpoint landed: the first take is current");
+                firstEnds = file.Current!.Value.FinalAddress;
                 before = WholeNow(store, sector);
 
                 Upsert(store, 0, Keys / 3, 2);           // rewrites some chains
@@ -115,18 +126,24 @@ namespace Tsavorite.test
                 {
                     var second = file.Take(store, store.Log.TailAddress, sector);
                     ClassicAssert.IsFalse(second.Whole, "the second take patches the first");
+                    ClassicAssert.AreEqual(1, file.Current!.Value.Take, "a take written down is pending: the image still names the take before it");
+                    if (landed) ClassicAssert.IsTrue(file.Commit(), "the take's log checkpoint landed: it is committed");
                     ClassicAssert.AreEqual("none", killAt, "the kill step was never reached");
                 }
                 catch (Killed) { }
                 after = WholeNow(store, sector);
             }
 
+            // the open: the log checkpoint a recovery reads ends past the second take only where that take's checkpoint landed
             using var reopened = IndexImageFile.Open(path);
-            var survived = killAt is "none" or "redo-flushed" or "applied-half" or "applied";
+            reopened.PairWith(landed ? long.MaxValue : firstEnds);
             ClassicAssert.IsTrue(reopened.Current.HasValue, "the image names no take");
-            ClassicAssert.AreEqual(survived ? 2 : 1, reopened.Current.Value.Take, $"killed at {killAt}: the take the image opened at");
-            var differ = FileDifferences(reopened, survived ? after : before);
+            ClassicAssert.AreEqual(opensAs, reopened.Current.Value.Take, $"killed at {killAt}, its checkpoint {(landed ? "landed" : "did not land")}: the take the image opened at. "
+                + "MUTANT (a take applied and named as it is taken): 2 where the log ends at 1, and the recovery refuses the image");
+            ClassicAssert.LessOrEqual(reopened.Current.Value.FinalAddress, landed ? long.MaxValue : firstEnds, "the take that stands ends at or below the log the recovery opens");
+            var differ = FileDifferences(reopened, opensAs == 2 ? after : before);
             ClassicAssert.AreEqual(0, differ.Count, $"killed at {killAt}: chains that differ from the whole copy of that take: " + string.Join("; ", differ));
+            if (!landed && killAt != "redo-torn") ClassicAssert.AreEqual(0, new FileInfo(path + ".redo").Length, "a redo past the log the recovery opens is given back: it can never stand");
         }
 
         /// <summary>mesh broker 12-05: each partial take copied its entries into a redo record, a large-object array every checkpoint
@@ -152,8 +169,10 @@ namespace Tsavorite.test
             using var file = IndexImageFile.Open(Path.Join(MethodTestDir, "ht.img"));
             Upsert(store, 0, Keys, 1);
             _ = file.Take(store, store.Log.TailAddress, sector);
+            _ = file.Commit();
             Upsert(store, 0, Keys, 2);
             _ = file.Take(store, store.Log.TailAddress, sector);   // warm: the entries buffer has grown to a take of every chain
+            _ = file.Commit();
             Upsert(store, 0, Keys, 3);
             var allocated = GC.GetAllocatedBytesForCurrentThread();
             var take = file.Take(store, store.Log.TailAddress, sector);
@@ -167,10 +186,14 @@ namespace Tsavorite.test
         /// <summary>A whole take after another take (as after a grow, or past its redo cap): killed before it is named, the image opens as the
         /// take before it, equal to the whole copy of the table at that take; killed after, as itself. MUTANT (one body, its header cleared
         /// first): killed before its name, the image holds no take.</summary>
-        [Test]
+        [TestCase("whole-written", true, 1)]
+        [TestCase("whole-flushed", true, 1)]
+        [TestCase("whole-named", true, 2)]      // killed inside the commit: both sides name a take, and the log covers the newer
+        [TestCase("none", true, 2)]
+        [TestCase("none", false, 1)]            // written and named on its side, and the kill came before its log checkpoint was durable
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
-        public void A_whole_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself([Values("whole-written", "whole-flushed", "whole-named", "none")] string killAt)
+        public void A_whole_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself(string killAt, bool landed, int opensAs)
         {
             using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
             using var store = Open(device);
@@ -178,24 +201,33 @@ namespace Tsavorite.test
             var sector = (int)device.SectorSize;
             var path = Path.Join(MethodTestDir, "ht.img");
             Image before, after;
+            long firstEnds;
             using (var file = IndexImageFile.Open(path))
             {
                 Upsert(store, 0, Keys, 1);
                 _ = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.IsTrue(file.Commit());
+                firstEnds = file.Current!.Value.FinalAddress;
                 before = WholeNow(store, sector);
                 Upsert(store, 0, Keys / 3, 2);
                 Upsert(store, Keys, Keys / 3, 3);
                 store.MarkImageWhole();                 // as after a grow: the next take is whole
                 file.KillAt = step => { if (step == killAt) throw new Killed(step); };
-                if (killAt == "none") ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "CONTROL: the second take is whole");
-                else Assert.Throws<Killed>(() => file.Take(store, store.Log.TailAddress, sector));
+                try
+                {
+                    ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "CONTROL: the second take is whole");
+                    ClassicAssert.AreEqual(1, file.Current!.Value.Take, "a whole take written down is pending: the image still names the take before it");
+                    if (landed) ClassicAssert.IsTrue(file.Commit());
+                    ClassicAssert.AreEqual("none", killAt, "the kill step was never reached");
+                }
+                catch (Killed) { }
                 after = WholeNow(store, sector);
             }
             using var reopened = IndexImageFile.Open(path);
-            var named = killAt is "whole-named" or "none";
+            reopened.PairWith(landed ? long.MaxValue : firstEnds);
             ClassicAssert.IsTrue(reopened.Current.HasValue, $"killed at {killAt}: the image holds no take. A whole take cut short must leave the take before it");
-            ClassicAssert.AreEqual(named ? 2 : 1, reopened.Current.Value.Take, $"killed at {killAt}: the take the image opened at");
-            var differ = FileDifferences(reopened, named ? after : before);
+            ClassicAssert.AreEqual(opensAs, reopened.Current.Value.Take, $"killed at {killAt}, its checkpoint {(landed ? "landed" : "did not land")}: the take the image opened at");
+            var differ = FileDifferences(reopened, opensAs == 2 ? after : before);
             ClassicAssert.AreEqual(0, differ.Count, $"killed at {killAt}: chains that differ from the whole copy of that take (a mixed table): " + string.Join("; ", differ));
         }
 
@@ -237,21 +269,60 @@ namespace Tsavorite.test
             {
                 Upsert(store, 0, Keys, 1);
                 ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 1 is whole");
+                ClassicAssert.IsTrue(file.Commit());
                 Upsert(store, 0, Keys / 3, 2);
                 ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "take 2 patches it");
+                ClassicAssert.IsTrue(file.Commit());
                 Upsert(store, Keys, Keys / 3, 3);
                 store.MarkImageWhole();
                 ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 3 is whole, on the other side");
+                ClassicAssert.IsTrue(file.Commit());
                 StringAssert.EndsWith(".b", file.Path, "CONTROL: the second whole take was written to the other side");
                 Upsert(store, 0, Keys / 5, 4);
                 ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "take 4 patches the side take 3 wrote");
+                ClassicAssert.IsTrue(file.Commit());
+                ClassicAssert.AreEqual(0, file.TakesDropped, "CONTROL: every take was committed before the next");
                 last = WholeNow(store, sector);
             }
             using var reopened = IndexImageFile.Open(path);
+            reopened.PairWith(long.MaxValue);
             ClassicAssert.AreEqual(4, reopened.Current!.Value.Take, "the image opens at its last take");
             var differ = FileDifferences(reopened, last);
             ClassicAssert.AreEqual(0, differ.Count, "chains that differ from the whole copy at the last take: " + string.Join("; ", differ));
             ClassicAssert.AreEqual(0, new FileInfo(path).Length, "the side that lost (the first whole take's) gave its bytes back at the open");
+        }
+
+        /// <summary>A take whose checkpoint never landed is dropped by the next take, which copies every chain: the marks of the chains
+        /// the dropped take copied went with it. MUTANT (the next take patches as if the dropped one stood): the image misses its chains.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_never_committed_is_dropped_and_the_next_take_is_whole()
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            var path = Path.Join(MethodTestDir, "ht.img");
+            Image last;
+            using (var file = IndexImageFile.Open(path))
+            {
+                Upsert(store, 0, Keys, 1);
+                _ = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.IsTrue(file.Commit());
+                Upsert(store, 0, Keys / 3, 2);
+                ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "CONTROL: take 2 is a patch, left pending");
+                Upsert(store, Keys, Keys / 5, 3);
+                ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 2 was never committed: take 3 copies every chain");
+                ClassicAssert.AreEqual(1, file.TakesDropped, "and the drop is counted");
+                ClassicAssert.IsTrue(file.Commit());
+                last = WholeNow(store, sector);
+            }
+            using var reopened = IndexImageFile.Open(path);
+            reopened.PairWith(long.MaxValue);
+            ClassicAssert.AreEqual(3, reopened.Current!.Value.Take);
+            var differ = FileDifferences(reopened, last);
+            ClassicAssert.AreEqual(0, differ.Count, "chains that differ from the whole copy at take 3: " + string.Join("; ", differ));
         }
     }
 }

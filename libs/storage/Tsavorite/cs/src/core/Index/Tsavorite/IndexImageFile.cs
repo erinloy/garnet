@@ -23,6 +23,14 @@ namespace Tsavorite.core
     /// redo's hash or its take number refuses it), or a complete redo that <see cref="Open"/> applies again: an apply writes the same bytes
     /// at the same offsets, so applying twice is applying once. A whole take (the first, or after the table was swapped) writes the image
     /// directly behind a header that names no take, so a kill mid-way leaves no image at all, never a mixed one.</para>
+    ///
+    /// <para>A TAKE IS PENDING UNTIL ITS LOG CHECKPOINT IS DURABLE (rg 12-21). A recovery opens from a take only when the log checkpoint
+    /// it recovers ends at or past the take (<c>ImageThatPairs</c>). A take was applied and named before that checkpoint existed, so a
+    /// kill inside any checkpoint left an image past the newest log checkpoint, and every such open read the index checkpoint instead
+    /// (mesh broker 19:16Z and 20:01Z: index_image_opens refused, 7.6 GB of ht.dat read, 0.84 then 2.82 GB replayed). <see cref="Take"/>
+    /// now only writes the take down (a partial take's redo; a whole take's other side) and <see cref="Commit"/> applies and names it
+    /// once the caller's recovery point names a log checkpoint that covers it. A kill before the commit leaves the take before it,
+    /// which that recovery point still pairs with; <see cref="PairWith"/> at the open finishes a take whose checkpoint did land.</para>
     /// </summary>
     public sealed unsafe class IndexImageFile : IIndexImageSink, IDisposable
     {
@@ -42,6 +50,9 @@ namespace Tsavorite.core
         FileStream image;    // the side read or written now: the current side, or the other while a whole take is copied into it
         IndexImageHeader? current;
         long lastTake;
+        IndexImageHeader? pending;   // written down by Take, not yet applied or (a partial take) named: see Commit
+        bool pendingWhole;
+        int pendingSide;             // the side a pending whole take was copied into
 
         // the take being copied
         bool whole;
@@ -67,10 +78,16 @@ namespace Tsavorite.core
         /// <summary>The take the image holds, or null when it holds none (never written, or its first whole take was cut).</summary>
         public IndexImageHeader? Current => current;
 
+        /// <summary>The take written down and waiting for <see cref="Commit"/>, or null.</summary>
+        public IndexImageHeader? Pending => pending;
+
+        /// <summary>Takes dropped because the next take began before they were committed: each makes that next take whole.</summary>
+        public long TakesDropped { get; private set; }
+
         /// <summary>The path of the side that holds the current take, whose table starts at <see cref="HeaderBytes"/>.</summary>
         public string Path => sides[side].Name;
 
-        /// <summary>Opens the image at <paramref name="path"/> and finishes the take its redo holds if the kill came after the redo was flushed.</summary>
+        /// <summary>Opens the image at <paramref name="path"/>: its newest named take is <see cref="Current"/> until <see cref="PairWith"/> decides.</summary>
         public static IndexImageFile Open(string path)
         {
             var file = new IndexImageFile(path);
@@ -81,10 +98,7 @@ namespace Tsavorite.core
                 file.image = file.sides[file.side];
                 file.current = file.side == 1 ? b : a;
                 file.lastTake = Math.Max(a?.Take ?? 0, b?.Take ?? 0);
-                file.ApplyRedoIfNext();
-                // the other side holds an older take or a whole take a kill cut: its bytes are given back until the next whole take writes it
-                if (file.current is not null && file.sides[1 - file.side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
-                return file;
+                return file;   // nothing is applied or given back here: which take stands is decided against the log a recovery opens (PairWith)
             }
             catch
             {
@@ -94,7 +108,8 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Copies the chains marked since the last take into the image and makes it current; returns what the copy took.
+        /// Copies the chains marked since the last take and writes them down as the pending take; <see cref="Commit"/> makes it current.
+        /// Returns what the copy took.
         /// <paramref name="startAddress"/> is the log address from which a recovery from this image replays: at or before the address the
         /// log had reached when the copy began, as an index checkpoint's start address is.
         /// </summary>
@@ -102,9 +117,12 @@ namespace Tsavorite.core
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
+            // a take never committed (its checkpoint did not land): the marks of the chains it copied went with it, so this copy takes every chain
+            if (pending is not null) { DropPending(); store.MarkImageWhole(); }
             if (current is null) store.MarkImageWhole();   // the file holds no take: no partial copy can patch it
             entryCount = 0;
             var take = Math.Max(current?.Take ?? 0, lastTake) + 1;   // never reused, so a redo left from before a whole take matches none
+            var kept = false;
             try
             {
                 var copy = store.CopyDirtyChains(this, sectorSize);
@@ -112,7 +130,7 @@ namespace Tsavorite.core
                 var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
                 if (copy.Whole) WriteWhole(header);
                 else WritePartial(header);
-                (current, lastTake) = (header, take);
+                (pending, pendingWhole, lastTake, kept) = (header, copy.Whole, take, !copy.Whole);   // a partial take's entries wait for Commit
                 return copy;
             }
             catch
@@ -122,7 +140,70 @@ namespace Tsavorite.core
                 store.MarkImageWhole();
                 throw;
             }
-            finally { FreeEntries(); image = sides[side]; }   // a whole take that threw leaves the side it wrote unnamed
+            finally { if (!kept) FreeEntries(); image = sides[side]; }   // a whole take that threw leaves the side it wrote unnamed
+        }
+
+        bool applyFailed;   // a commit's patch threw part way: the current side is mixed until its redo is applied whole
+
+        /// <summary>Makes the pending take current: a partial take is patched into the image and named, a whole take's older side gives
+        /// its name up. Called once the caller's recovery point names a log checkpoint that ends at or past the take, never before:
+        /// a recovery that opens an older log refuses an image past it. False when no take is pending.</summary>
+        public bool Commit()
+        {
+            if (pending is not { } p) return false;
+            if (pendingWhole)
+            {
+                if (pendingSide != side)
+                {
+                    // one take on one side: the older gives its name up. A kill before this leaves two named takes, and an open takes the newer the log covers.
+                    KillAt?.Invoke("whole-named");
+                    WriteSlots(sides[side], null);
+                    side = pendingSide;
+                }
+                image = sides[side];
+            }
+            else
+            {
+                image = sides[side];
+                applyFailed = true;
+                Apply(new ReadOnlySpan<byte>(entries, checked(entryCount * EntryBytes)), half: KillAt is not null);
+                KillAt?.Invoke("applied");
+                WriteSlots(image, p);
+                applyFailed = false;
+                FreeEntries();
+            }
+            (current, pending) = (p, null);
+            return true;
+        }
+
+        void DropPending()
+        {
+            if (pendingWhole) WriteSlots(sides[pendingSide], null);
+            else
+            {
+                if (applyFailed) WriteSlots(sides[side], null);   // patched part way and its redo goes below: this side names no take
+                redo.SetLength(0);
+                redo.Flush(flushToDisk: true);
+                FreeEntries();
+            }
+            (pending, applyFailed) = (null, false);
+            TakesDropped++;
+        }
+
+        /// <summary>Decides which take stands for a recovery whose log checkpoint ends at <paramref name="logFinal"/>: the newest named
+        /// take that log covers, then the redo's take if it is whole, next, and covered (its checkpoint landed and the kill came before
+        /// its commit finished). A newer take the log does not reach names records this recovery drops, so it and an uncovered redo are
+        /// given back. Where no take is covered nothing changes, and the caller refuses the image by name.</summary>
+        internal void PairWith(long logFinal)
+        {
+            IndexImageHeader?[] named = [ReadHeader(sides[0]), ReadHeader(sides[1])];
+            var newer = named[1] is { } inB && (named[0] is not { } inA || inB.Take > inA.Take) ? 1 : 0;
+            int? stands = named[newer] is { } n && n.FinalAddress <= logFinal ? newer : named[1 - newer] is { } o && o.FinalAddress <= logFinal ? 1 - newer : null;
+            if (stands is not { } s) return;
+            (side, current) = (s, named[s]);
+            image = sides[side];
+            if (sides[1 - side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
+            ApplyRedoIfNext(logFinal);
         }
 
         void FreeEntries()
@@ -169,12 +250,8 @@ namespace Tsavorite.core
             KillAt?.Invoke("whole-written");
             image.Flush(flushToDisk: true);
             KillAt?.Invoke("whole-flushed");
-            WriteSlots(image, header);
-            if (ReferenceEquals(image, sides[side])) return;
-            // one take on one side: the older gives its name up. A kill before this leaves two whole takes, and an open takes the newer.
-            KillAt?.Invoke("whole-named");
-            WriteSlots(sides[side], null);
-            side = 1 - side;
+            WriteSlots(image, header);   // named on the side it was copied into; the side holding the current take keeps its name until Commit
+            pendingSide = ReferenceEquals(image, sides[side]) ? side : 1 - side;
         }
 
         void WritePartial(IndexImageHeader header)
@@ -204,11 +281,7 @@ namespace Tsavorite.core
             redo.Write(hash);
             redo.SetLength(Prefix + entriesSpan.Length + 8);
             redo.Flush(flushToDisk: true);
-            KillAt?.Invoke("redo-flushed");
-
-            Apply(entriesSpan, half: KillAt is not null);
-            KillAt?.Invoke("applied");
-            WriteSlots(image, header);
+            KillAt?.Invoke("redo-flushed");   // the image is untouched: Commit patches it once the take's log checkpoint is durable
         }
 
         /// <summary><see cref="Utility.HashBytes"/> of <paramref name="a"/> then <paramref name="b"/> as one span, with neither copied;
@@ -275,8 +348,9 @@ namespace Tsavorite.core
         // write ops/s at 150-300 B). Only a real move seeks.
         void SeekImage(long to) { if (image.Position != to) image.Position = to; }
 
-        /// <summary>Applies the redo when it is whole and is the take after the image's: a kill came after it was flushed.</summary>
-        void ApplyRedoIfNext()
+        /// <summary>Applies the redo when it is whole, is the take after the image's, and ends at or below <paramref name="logFinal"/>;
+        /// a whole next redo past it is given back.</summary>
+        void ApplyRedoIfNext(long logFinal)
         {
             if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return;
             var record = new byte[redo.Length];
@@ -289,6 +363,7 @@ namespace Tsavorite.core
             if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets) return;   // already applied, or of another table
             var count = BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8));
             if (16 + HeaderFields * 8 + count * EntryBytes != body) return;
+            if (header.FinalAddress > logFinal) { redo.SetLength(0); redo.Flush(flushToDisk: true); return; }
             Apply(record.AsSpan(16 + HeaderFields * 8, (int)count * EntryBytes));
             WriteSlots(image, header);
             (current, lastTake) = (header, header.Take);

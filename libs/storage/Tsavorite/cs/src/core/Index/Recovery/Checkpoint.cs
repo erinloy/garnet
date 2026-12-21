@@ -50,6 +50,7 @@ namespace Tsavorite.core
         {
             _hybridLogCheckpoint.info.cookie = checkpointManager.GetCookie();
             checkpointManager.CommitLogCheckpointMetadata(_hybridLogCheckpointToken, _hybridLogCheckpoint.info.ToByteArray());
+            LogCheckpointLanded(_hybridLogCheckpointToken);   // the image take made as this checkpoint began is now covered by a durable log checkpoint
         }
 
         internal void CleanupLogCheckpoint()

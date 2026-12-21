@@ -84,6 +84,7 @@ namespace Tsavorite.test
             ClassicAssert.Greater(store.OverflowBucketCount, 0, "anti-vacuity: the table has overflow buckets to read");
             var (ok, _) = await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver);
             ClassicAssert.IsTrue(ok, "the log checkpoint completes");
+            if (!takeAfterCheckpoint) ClassicAssert.IsTrue(image.Commit(), "the log checkpoint covers the take: it is committed");
             if (takeAfterCheckpoint)
             {
                 Upsert(store, Keys, Keys / 4);
@@ -140,6 +141,41 @@ namespace Tsavorite.test
             ClassicAssert.IsTrue(reopened.LastRecoveryOpenedImage, $"the reopen read no image ({reopened.LastImageRefusal})");
             for (var i = 0; i < Keys + Keys / 4; i += 37) ClassicAssert.IsTrue(Read(reopened, i), $"key {i} after a reopen from the kept image");
             ClassicAssert.IsTrue(Read(reopened, Keys + Keys / 4 - 1), "the last key written before the second checkpoint");
+        }
+
+        /// <summary>rg 12-21, mesh broker 19:16Z and 20:01Z: a deploy killed the broker inside its stop's checkpoint, after the image take
+        /// and before the log checkpoint landed. The take had been applied and named, so the image ended past the newest log checkpoint
+        /// and both opens refused it (7.6 GB of ht.dat read, 0.84 then 2.82 GB replayed). A take is now pending until its log checkpoint
+        /// lands: killed in between, the store opens from the take before it. MUTANT (a take named as it is taken): refused.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task A_kill_between_an_image_take_and_its_log_checkpoint_opens_from_the_take_before_it()
+        {
+            var path = Path.Join(MethodTestDir, "killed.img");
+            using (var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false))
+            using (var store = Open(device))
+            {
+                store.TracksDirtyChains = true;
+                store.IndexImage = IndexImageFile.Open(path);
+                Upsert(store, 0, Keys);
+                ClassicAssert.IsTrue((await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver)).success, "the checkpoint completes");
+                var held = store.IndexImage.Current!.Value.Take;
+                Upsert(store, 0, Keys / 4);
+                Upsert(store, Keys, Keys / 4);
+                // the next checkpoint begins: its image take is written down, and the process dies before its log checkpoint lands
+                var take = store.IndexImage.Take(store, store.Log.TailAddress, (int)device.SectorSize);
+                ClassicAssert.IsFalse(take.Whole, "CONTROL: the second take patches the first");
+                ClassicAssert.Greater(take.Buckets, 0, "CONTROL: it copied the chains written since");
+                ClassicAssert.AreEqual(held, store.IndexImage.Current!.Value.Take, "the take is pending: the image still names the take its log checkpoint covers");
+            }
+            using var reopenedDevice = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false);
+            using var reopened = Open(reopenedDevice);
+            reopened.IndexImage = IndexImageFile.Open(path);
+            _ = await reopened.RecoverAsync();
+            ClassicAssert.IsTrue(reopened.LastRecoveryOpenedImage, $"killed between the take and its log checkpoint, the open refused the image ({reopened.LastImageRefusal})");
+            for (var i = 0; i < Keys; i += 37) ClassicAssert.IsTrue(Read(reopened, i), $"key {i} after an open from the take before the kill");
+            ClassicAssert.IsFalse(Read(reopened, Keys), "CONTROL: a key written after the last log checkpoint is not recovered");
         }
 
         [Test]
