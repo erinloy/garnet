@@ -81,7 +81,8 @@ namespace Tsavorite.core
         /// <summary>The take written down and waiting for <see cref="Commit"/>, or null.</summary>
         public IndexImageHeader? Pending => pending;
 
-        /// <summary>Takes dropped because the next take began before they were committed: each makes that next take whole.</summary>
+        /// <summary>Takes dropped because the next take began before they were committed: that take copies a dropped patch's chains
+        /// again, and is whole after a dropped whole take.</summary>
         public long TakesDropped { get; private set; }
 
         /// <summary>The path of the side that holds the current take, whose table starts at <see cref="HeaderBytes"/>.</summary>
@@ -117,8 +118,18 @@ namespace Tsavorite.core
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
-            // a take never committed (its checkpoint did not land): the marks of the chains it copied went with it, so this copy takes every chain
-            if (pending is not null) { DropPending(); store.MarkImageWhole(); }
+            // a take never committed (its checkpoint did not become a recovery point): the marks of the chains it copied went with it. A
+            // patch's chains are marked again, so this copy takes them with what was written since and costs what changed; a whole
+            // take has no marks to give back, so this copy is whole too
+            if (pending is not null)
+            {
+                if (pendingWhole) store.MarkImageWhole();
+                else
+                    for (var i = 0; i < entryCount; i++)
+                        if (BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(entries + (long)i * EntryBytes, 8)) is var offset && offset < alignedMainBytes)
+                            store.MarkChainDirty((long)(offset / BucketBytes));   // a chain is marked by its main bucket
+                DropPending();
+            }
             if (current is null) store.MarkImageWhole();   // the file holds no take: no partial copy can patch it
             entryCount = 0;
             var take = Math.Max(current?.Take ?? 0, lastTake) + 1;   // never reused, so a redo left from before a whole take matches none

@@ -292,12 +292,14 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(0, new FileInfo(path).Length, "the side that lost (the first whole take's) gave its bytes back at the open");
         }
 
-        /// <summary>A take whose checkpoint never landed is dropped by the next take, which copies every chain: the marks of the chains
-        /// the dropped take copied went with it. MUTANT (the next take patches as if the dropped one stood): the image misses its chains.</summary>
-        [Test]
+        /// <summary>A take whose checkpoint never became a recovery point is dropped by the next take. A dropped patch's chains are marked
+        /// again, so the next take is a patch that carries them and the writes since: it costs what changed, not the table. A dropped
+        /// whole take makes the next whole. MUTANT (dropped, its chains not marked again): the image misses the dropped take's chains.</summary>
+        [TestCase(false)]
+        [TestCase(true)]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
-        public void A_take_never_committed_is_dropped_and_the_next_take_is_whole()
+        public void A_take_never_committed_is_dropped_and_the_next_take_carries_its_chains(bool droppedIsWhole)
         {
             using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
             using var store = Open(device);
@@ -311,10 +313,14 @@ namespace Tsavorite.test
                 _ = file.Take(store, store.Log.TailAddress, sector);
                 ClassicAssert.IsTrue(file.Commit());
                 Upsert(store, 0, Keys / 3, 2);
-                ClassicAssert.IsFalse(file.Take(store, store.Log.TailAddress, sector).Whole, "CONTROL: take 2 is a patch, left pending");
-                Upsert(store, Keys, Keys / 5, 3);
-                ClassicAssert.IsTrue(file.Take(store, store.Log.TailAddress, sector).Whole, "take 2 was never committed: take 3 copies every chain");
-                ClassicAssert.AreEqual(1, file.TakesDropped, "and the drop is counted");
+                if (droppedIsWhole) store.MarkImageWhole();
+                var dropped = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.AreEqual(droppedIsWhole, dropped.Whole, "CONTROL: take 2, left pending");
+                Upsert(store, Keys, 8, 3);   // a handful of chains written since
+                var next = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.AreEqual(1, file.TakesDropped, "take 2 was never committed: it is dropped, and counted");
+                ClassicAssert.AreEqual(droppedIsWhole, next.Whole, "after a dropped patch the next take is a patch; after a dropped whole take, whole");
+                if (!droppedIsWhole) ClassicAssert.GreaterOrEqual(next.Chains, dropped.Chains, $"the patch carries the dropped take's {dropped.Chains} chains again. MUTANT (not marked again): only the few written since");
                 ClassicAssert.IsTrue(file.Commit());
                 last = WholeNow(store, sector);
             }
