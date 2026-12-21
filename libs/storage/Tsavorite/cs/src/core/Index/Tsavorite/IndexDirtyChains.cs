@@ -133,11 +133,10 @@ namespace Tsavorite.core
                 // it. Counting chains let a take of 262,144 main buckets over 23M overflow ones go partial, reach the cap at 29,826,104 entries,
                 // throw (after growing a 2 GB entries buffer), fail the checkpoint and the log budget pass with it, and repeat at every partial take
                 // (12:02, 12:06, 12:12Z). So the marked chains' buckets are counted (a walk of their links, which the copy walks anyway), and a
-                // take whose redo would pass the cap, or would copy more than half the table's buckets, is whole.
+                // take whose redo would pass the cap is whole.
                 if (!whole)
                 {
                     var cap = IndexImageMaxRedoBytes / IndexImageFile.EntryBytes;
-                    var half = (table.size + overflowBucketsAllocator.GetMaxValidAddress()) / 2;
                     long marked = 0;
                     for (var w = 0; w < dirty.Length && !whole; w++)
                     {
@@ -148,7 +147,7 @@ namespace Tsavorite.core
                             bits &= bits - 1;
                             if (j >= table.size) continue;
                             marked += ChainBuckets(table.tableAligned, j);
-                            whole = marked > cap || marked > half;
+                            whole = marked > cap;
                         }
                     }
                 }
