@@ -143,7 +143,7 @@ namespace Tsavorite.test
             ClassicAssert.LessOrEqual(reopened.Current.Value.FinalAddress, landed ? long.MaxValue : firstEnds, "the take that stands ends at or below the log the recovery opens");
             var differ = FileDifferences(reopened, opensAs == 2 ? after : before);
             ClassicAssert.AreEqual(0, differ.Count, $"killed at {killAt}: chains that differ from the whole copy of that take: " + string.Join("; ", differ));
-            if (!landed && killAt != "redo-torn") ClassicAssert.AreEqual(0, new FileInfo(path + ".redo").Length, "a redo past the log the recovery opens is given back: it can never stand");
+            if (!landed) ClassicAssert.AreEqual(0, new FileInfo(path + ".redo").Length, "a redo the open did not apply is given back: it can stand at no later open");
         }
 
         /// <summary>mesh broker 12-05: each partial take copied its entries into a redo record, a large-object array every checkpoint
@@ -290,6 +290,84 @@ namespace Tsavorite.test
             var differ = FileDifferences(reopened, last);
             ClassicAssert.AreEqual(0, differ.Count, "chains that differ from the whole copy at the last take: " + string.Join("; ", differ));
             ClassicAssert.AreEqual(0, new FileInfo(path).Length, "the side that lost (the first whole take's) gave its bytes back at the open");
+        }
+
+        /// <summary>rg 12-21: a take that ends past the log a recovery opens is of a history that recovery drops. It was refused and kept
+        /// its name, so once the next life's log had grown past its final address (a life may name no take of its own: a stop defers a
+        /// whole take) a later open took it for its own, a table whose entries name another history's addresses. The open that finds it
+        /// past its log takes its name. MUTANT (refused and left named): the later open stands on take 2.</summary>
+        [TestCase(false)]   // a patch, in the side that held the take before it
+        [TestCase(true)]    // a whole take, on the other side
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_past_the_log_an_open_recovers_stands_at_no_later_open(bool whole)
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            var path = Path.Join(MethodTestDir, "ht.img");
+            long firstEnds;
+            using (var file = IndexImageFile.Open(path))
+            {
+                Upsert(store, 0, Keys, 1);
+                _ = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.IsTrue(file.Commit());
+                firstEnds = file.Current!.Value.FinalAddress;
+                Upsert(store, 0, Keys / 3, 2);
+                if (whole) store.MarkImageWhole();
+                ClassicAssert.AreEqual(whole, file.Take(store, store.Log.TailAddress, sector).Whole);
+                ClassicAssert.IsTrue(file.Commit(), "take 2's checkpoint landed: it is named");
+            }
+            // the next open recovers the checkpoint before it (the newest was torn, or the recovery point names the older one)
+            using (var older = IndexImageFile.Open(path))
+            {
+                older.PairWith(firstEnds);
+                ClassicAssert.AreEqual(1, older.TakesPastTheLog, "CONTROL: take 2 ends past the log this open recovers");
+                ClassicAssert.IsFalse(older.Current.HasValue, "take 2 does not stand, and take 1 was patched or unnamed by it: the image holds no take");
+            }
+            // that life writes past take 2's final address and names no take of its own; then the open after it
+            using var later = IndexImageFile.Open(path);
+            later.PairWith(long.MaxValue);
+            ClassicAssert.IsFalse(later.Current.HasValue, "a take of the dropped history stands at no later open. MUTANT (left named): take 2 stands here");
+        }
+
+        /// <summary>The same for a take left pending at a kill: its redo, or the other side it named, is given back by the open that
+        /// recovers the log before it, so the open after a longer life stands on the take before it. MUTANT (left): take 2.</summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public void A_take_left_pending_at_a_kill_stands_at_no_later_open(bool whole)
+        {
+            using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "image.log"));
+            using var store = Open(device);
+            store.TracksDirtyChains = true;
+            var sector = (int)device.SectorSize;
+            var path = Path.Join(MethodTestDir, "ht.img");
+            long firstEnds;
+            Image before;
+            using (var file = IndexImageFile.Open(path))
+            {
+                Upsert(store, 0, Keys, 1);
+                _ = file.Take(store, store.Log.TailAddress, sector);
+                ClassicAssert.IsTrue(file.Commit());
+                firstEnds = file.Current!.Value.FinalAddress;
+                before = WholeNow(store, sector);
+                Upsert(store, 0, Keys / 3, 2);
+                if (whole) store.MarkImageWhole();
+                ClassicAssert.AreEqual(whole, file.Take(store, store.Log.TailAddress, sector).Whole, "take 2, written down and never committed: the kill");
+            }
+            using (var older = IndexImageFile.Open(path))
+            {
+                older.PairWith(firstEnds);
+                ClassicAssert.AreEqual(1, older.Current!.Value.Take, "CONTROL: the open after the kill stands on take 1");
+            }
+            using var later = IndexImageFile.Open(path);
+            later.PairWith(long.MaxValue);
+            ClassicAssert.AreEqual(1, later.Current!.Value.Take, "the open after a longer life still stands on take 1. MUTANT (the pending take left): take 2");
+            var differ = FileDifferences(later, before);
+            ClassicAssert.AreEqual(0, differ.Count, "chains that differ from the whole copy at take 1: " + string.Join("; ", differ));
         }
 
         /// <summary>A take whose checkpoint never became a recovery point is dropped by the next take. A dropped patch's chains are marked

@@ -203,19 +203,26 @@ namespace Tsavorite.core
 
         /// <summary>Decides which take stands for a recovery whose log checkpoint ends at <paramref name="logFinal"/>: the newest named
         /// take that log covers, then the redo's take if it is whole, next, and covered (its checkpoint landed and the kill came before
-        /// its commit finished). A newer take the log does not reach names records this recovery drops, so it and an uncovered redo are
-        /// given back. Where no take is covered nothing changes, and the caller refuses the image by name.</summary>
+        /// its commit finished).
+        /// <para>A take past that log is of a history this recovery drops, and it gives its name up here, for good. Refused and left named
+        /// (as it was until rg 12-21), it stood again at a later open: the next life's log grows past its final address along another
+        /// history, and a life that names no take of its own (a stop defers a whole take) leaves it the newest the log "covers", a table
+        /// whose entries name the dropped history's addresses. A redo that is not applied here goes the same way.</para></summary>
         internal void PairWith(long logFinal)
         {
             IndexImageHeader?[] named = [ReadHeader(sides[0]), ReadHeader(sides[1])];
+            for (var i = 0; i < 2; i++)
+                if (named[i] is { } past && past.FinalAddress > logFinal) { WriteSlots(sides[i], null); named[i] = null; TakesPastTheLog++; }
             var newer = named[1] is { } inB && (named[0] is not { } inA || inB.Take > inA.Take) ? 1 : 0;
-            int? stands = named[newer] is { } n && n.FinalAddress <= logFinal ? newer : named[1 - newer] is { } o && o.FinalAddress <= logFinal ? 1 - newer : null;
-            if (stands is not { } s) return;
-            (side, current) = (s, named[s]);
+            var stands = named[newer] is not null ? newer : named[1 - newer] is not null ? 1 - newer : -1;
+            (side, current) = stands < 0 ? (0, null) : (stands, named[stands]);
             image = sides[side];
-            if (sides[1 - side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
-            ApplyRedoIfNext(logFinal);
+            if (stands >= 0 && sides[1 - side] is { Length: > 0 } lost) { lost.SetLength(0); lost.Flush(flushToDisk: true); }
+            if (!(stands >= 0 && ApplyRedoIfNext(logFinal)) && redo.Length > 0) { redo.SetLength(0); redo.Flush(flushToDisk: true); }
         }
+
+        /// <summary>Takes that gave their name up at an open because they ended past the log it recovered.</summary>
+        public long TakesPastTheLog { get; private set; }
 
         void FreeEntries()
         {
@@ -360,24 +367,24 @@ namespace Tsavorite.core
         void SeekImage(long to) { if (image.Position != to) image.Position = to; }
 
         /// <summary>Applies the redo when it is whole, is the take after the image's, and ends at or below <paramref name="logFinal"/>;
-        /// a whole next redo past it is given back.</summary>
-        void ApplyRedoIfNext(long logFinal)
+        /// false for any other redo, which the caller gives back.</summary>
+        bool ApplyRedoIfNext(long logFinal)
         {
-            if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return;
+            if (current is not { } now || redo.Length < 16 + HeaderFields * 8 + 8) return false;
             var record = new byte[redo.Length];
             redo.Position = 0;
             redo.ReadExactly(record);
             var body = record.Length - 8;
-            if (BinaryPrimitives.ReadUInt64LittleEndian(record) != RedoMagic) return;
-            if (BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(body)) != Utility.HashBytes(record.AsSpan(0, body))) return;   // torn
+            if (BinaryPrimitives.ReadUInt64LittleEndian(record) != RedoMagic) return false;
+            if (BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(body)) != Utility.HashBytes(record.AsSpan(0, body))) return false;   // torn
             var header = ReadHeaderFields(record.AsSpan(8));
-            if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets) return;   // already applied, or of another table
+            if (header.Take != now.Take + 1 || header.MainBuckets != now.MainBuckets) return false;   // already applied, or of another table
             var count = BinaryPrimitives.ReadInt64LittleEndian(record.AsSpan(8 + HeaderFields * 8));
-            if (16 + HeaderFields * 8 + count * EntryBytes != body) return;
-            if (header.FinalAddress > logFinal) { redo.SetLength(0); redo.Flush(flushToDisk: true); return; }
+            if (16 + HeaderFields * 8 + count * EntryBytes != body || header.FinalAddress > logFinal) return false;
             Apply(record.AsSpan(16 + HeaderFields * 8, (int)count * EntryBytes));
             WriteSlots(image, header);
             (current, lastTake) = (header, header.Take);
+            return true;
         }
 
         static IndexImageHeader? ReadHeader(FileStream image)
