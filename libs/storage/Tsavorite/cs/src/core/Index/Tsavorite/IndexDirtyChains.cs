@@ -97,7 +97,7 @@ namespace Tsavorite.core
             if (IndexImageDefersWholeTake && IndexImageTakeIsWhole()) { IndexImageWholeTakesDeferred++; return; }
             lock (image)
             {
-                indexImageTakeCoveredBy = Guid.Empty;   // a new take is covered by no log checkpoint yet
+                lock (indexImageCover) indexImageCoveredFirst = indexImageCoveredLast = Guid.Empty;   // a new take is covered by no log checkpoint yet
                 var copy = image.Take(this, Log.TailAddress, sectorSize);
                 if (copy.Deferred) IndexImageWholeTakesDeferred++; else LastIndexImageTake = copy;
             }
@@ -108,12 +108,19 @@ namespace Tsavorite.core
         /// take is committed as the log checkpoint's metadata is, which is the point a recovery of the newest log checkpoint opens.</summary>
         public bool IndexImageCommitIsTheCallers { get; set; }
 
-        Guid indexImageTakeCoveredBy;   // the newest log checkpoint whose metadata landed after the pending take was written down
+        // The first and the newest log checkpoint whose metadata landed after the pending take was written down: each ends past the take. Under
+        // a lock of their own: a commit holds the image's for as long as it writes (mesh 12-22: tens of seconds), and no log checkpoint waits for that.
+        readonly object indexImageCover = new();
+        Guid indexImageCoveredFirst, indexImageCoveredLast;
 
         void LogCheckpointLanded(Guid logToken)
         {
             if (IndexImage is not { } image) return;
-            lock (image) indexImageTakeCoveredBy = logToken;
+            lock (indexImageCover)
+            {
+                if (indexImageCoveredFirst == Guid.Empty) indexImageCoveredFirst = logToken;
+                indexImageCoveredLast = logToken;
+            }
             if (!IndexImageCommitIsTheCallers) _ = CommitIndexImage(logToken);
         }
 
@@ -123,7 +130,11 @@ namespace Tsavorite.core
         public bool CommitIndexImage(Guid durableLogToken)
         {
             if (IndexImage is not { } image || durableLogToken == Guid.Empty) return false;
-            lock (image) return durableLogToken == indexImageTakeCoveredBy && image.Commit();
+            lock (image)
+            {
+                lock (indexImageCover) if (durableLogToken != indexImageCoveredFirst && durableLogToken != indexImageCoveredLast) return false;
+                return image.Commit();
+            }
         }
 
         /// <summary>
