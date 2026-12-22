@@ -184,14 +184,15 @@ namespace Tsavorite.core
 
         /// <summary>Makes the image's pending take current (<see cref="IndexImageFile.Commit"/>), told that a recovery now opens the log
         /// checkpoint <paramref name="durableLogToken"/>. Nothing happens, and false is answered, unless that checkpoint landed after
-        /// the pending take was written down: a take is never named ahead of the log a recovery would read.</summary>
-        public bool CommitIndexImage(Guid durableLogToken)
+        /// the pending take was written down: a take is never named ahead of the log a recovery would read. <paramref name="stop"/> ends it part
+        /// way, as <see cref="IndexImageFile.Commit"/> says.</summary>
+        public bool CommitIndexImage(Guid durableLogToken, CancellationToken stop = default)
         {
             if (IndexImage is not { } image || durableLogToken == Guid.Empty || IndexImageTakeRuns) return false;
             lock (image)
             {
                 lock (indexImageCover) if (durableLogToken != indexImageCoveredFirst && durableLogToken != indexImageCoveredLast) return false;
-                return image.Commit();
+                return image.Commit(stop);
             }
         }
 

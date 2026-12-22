@@ -98,6 +98,7 @@ namespace Tsavorite.test
         [TestCase("redo-flushed", false, 1)]
         [TestCase("applied-half", true, 2)]     // killed inside the commit: the redo is applied again, whole
         [TestCase("applied", true, 2)]
+        [TestCase("stopped", true, 2)]          // told to stop half way through the patch: ended there, never waited out, and the open finishes it
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
         public void A_partial_take_killed_at_a_step_opens_as_the_take_before_it_or_as_itself(string killAt, bool landed, int opensAs)
@@ -121,16 +122,18 @@ namespace Tsavorite.test
 
                 Upsert(store, 0, Keys / 3, 2);           // rewrites some chains
                 Upsert(store, Keys, Keys / 3, 3);         // and adds keys, so some chains grow overflow buckets
-                file.KillAt = step => { if (step == killAt) throw new Killed(step); };
+                using var stop = new System.Threading.CancellationTokenSource();
+                file.KillAt = step => { if (step == killAt) throw new Killed(step); if (killAt == "stopped" && step == "applied-half") stop.Cancel(); };
                 try
                 {
                     var second = file.Take(store, store.Log.TailAddress, sector);
                     ClassicAssert.IsFalse(second.Whole, "the second take patches the first");
                     ClassicAssert.AreEqual(1, file.Current!.Value.Take, "a take written down is pending: the image still names the take before it");
-                    if (landed) ClassicAssert.IsTrue(file.Commit(), "the take's log checkpoint landed: it is committed");
+                    if (landed) ClassicAssert.IsTrue(file.Commit(stop.Token), "the take's log checkpoint landed: it is committed");
                     ClassicAssert.AreEqual("none", killAt, "the kill step was never reached");
                 }
                 catch (Killed) { }
+                catch (OperationCanceledException) when (killAt == "stopped") { ClassicAssert.AreEqual(1, file.Current!.Value.Take, "a patch that stopped names nothing"); }
                 after = WholeNow(store, sector);
             }
 

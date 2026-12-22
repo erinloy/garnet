@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Tsavorite.core
 {
@@ -158,8 +159,11 @@ namespace Tsavorite.core
 
         /// <summary>Makes the pending take current: a partial take is patched into the image and named, a whole take's older side gives
         /// its name up. Called once the caller's recovery point names a log checkpoint that ends at or past the take, never before:
-        /// a recovery that opens an older log refuses an image past it. False when no take is pending.</summary>
-        public bool Commit()
+        /// a recovery that opens an older log refuses an image past it. False when no take is pending.
+        /// <para><paramref name="stop"/> ends a patch between two buckets and this throws: the take stays pending, and its redo, whole on disk
+        /// since the take, is applied by the next commit or open, as after a kill (ziltch rg 12-22, mesh broker: a stop waited over 40 s behind
+        /// a patch of 4.5 million buckets, and was killed).</para></summary>
+        public bool Commit(CancellationToken stop = default)
         {
             if (pending is not { } p) return false;
             if (pendingWhole)
@@ -177,7 +181,7 @@ namespace Tsavorite.core
             {
                 image = sides[side];
                 applyFailed = true;
-                Apply(new ReadOnlySpan<byte>(entries, checked(entryCount * EntryBytes)), half: KillAt is not null);
+                Apply(new ReadOnlySpan<byte>(entries, checked(entryCount * EntryBytes)), half: KillAt is not null, stop);
                 KillAt?.Invoke("applied");
                 WriteSlots(image, p);
                 applyFailed = false;
@@ -347,9 +351,9 @@ namespace Tsavorite.core
         // were not adjacent: millions of 64 B writes, minutes in Apply, and a stop that timed out and killed the broker mid-take (15:32Z). The
         // patch is now copied into a writable map of the image (a memcpy a bucket; the OS writes back each dirty page once) and flushed once.
         // The live table maps the same file copy-on-write, and every view of one file sees the same pages, as a WriteFile's did.
-        unsafe void Apply(ReadOnlySpan<byte> applied, bool half = false)
+        unsafe void Apply(ReadOnlySpan<byte> applied, bool half = false, CancellationToken stop = default)
         {
-            var count = applied.Length / EntryBytes;
+            var (count, stopped) = (applied.Length / EntryBytes, false);
             if (count == 0) return;
             long end = 0;
             for (var i = 0; i < count; i++) end = Math.Max(end, (long)BinaryPrimitives.ReadUInt64LittleEndian(applied.Slice(i * EntryBytes, 8)));
@@ -373,6 +377,7 @@ namespace Tsavorite.core
                         Array.Sort(order, 0, count);
                         for (var i = 0; i < count; i++)
                         {
+                            if (stopped = stop.IsCancellationRequested) break;
                             var entry = applied.Slice(order[i].At * EntryBytes, EntryBytes);
                             var offset = HeaderBytes + (long)BinaryPrimitives.ReadUInt64LittleEndian(entry);
                             entry[8..].CopyTo(new Span<byte>(at + offset, BucketBytes));
@@ -380,10 +385,12 @@ namespace Tsavorite.core
                         }
                     }
                     finally { System.Buffers.ArrayPool<(ulong Offset, int At)>.Shared.Return(order); }
-                    view.Flush();
+                    if (!stopped) view.Flush();
                 }
                 finally { view.SafeMemoryMappedViewHandle.ReleasePointer(); }
+                if (stopped) view.SafeMemoryMappedViewHandle.Dispose();   // closed first, so the accessor's Dispose does not flush what was patched
             }
+            if (stopped) throw new OperationCanceledException("an index image's patch was stopped between two buckets; its redo stands", stop);
             image.Flush(flushToDisk: true);
         }
 
