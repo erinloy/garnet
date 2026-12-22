@@ -336,12 +336,12 @@ namespace Tsavorite.core
             for (var slot = 0; slot < Constants.kEntriesPerBucket; slot++) b->bucket_entries[slot] = 0;
         }
 
-        // An entry the scrub clears (ScrubEntriesBelowBegin): a main-log word below begin, not read-cache, tentative or a reserved tag's.
+        // An entry the scrub clears (ScrubEntriesBelowBegin): a main-log word below begin or a reserved tag's (address 1), not read-cache or tentative.
         private static bool Drops(long word, long begin)
         {
             HashBucketEntry entry = default;
             entry.word = word;
-            return !entry.IsReadCache && !entry.Tentative && entry.Address < begin && entry.Address != LogAddress.kTempInvalidAddress;
+            return !entry.IsReadCache && !entry.Tentative && entry.Address < begin;
         }
     }
 }

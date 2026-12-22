@@ -76,6 +76,13 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetToCurrent() => entry.word = bucket->bucket_entries[slot];
 
+        /// <summary>The slot this tag was found in no longer holds it: emptied, or taken by another tag.</summary>
+        internal readonly bool SlotLost
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => entry.word == 0 || entry.Tag != tag;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryCAS(long newLogicalAddress)
         {
@@ -83,7 +90,9 @@ namespace Tsavorite.core
             // may already hold the tag in an earlier free slot, so a CAS from 0 puts it in two slots and FindTag never sees this chain (Ziltch
             // broker probe 11-02: read-cache copies and main-log upserts/deletes landed in the second slot). Refused: the main log retries and
             // finds the tag again, a read-cache copy is abandoned. FindOrCreateTag's own CAS from 0 does not come here.
-            if (entry.word == 0)
+            // The emptied slot may have gone to another tag before this operation read it: a CAS from that word replaces the other tag's entry,
+            // and every key under it is lost. Refused the same way.
+            if (SlotLost)
                 return false;
             // Insert as the first record in the hash chain.
             HashBucketEntry updatedEntry = new()

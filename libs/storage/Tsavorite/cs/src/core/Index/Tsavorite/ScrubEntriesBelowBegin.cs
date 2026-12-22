@@ -8,8 +8,9 @@ namespace Tsavorite.core
     /// <summary>One bounded step of a live index scrub: entries it cleared, CASes it lost to a writer (skipped, never waited on),
     /// the bucket the next step starts at, whether the table is done, whether the step was refused (an index resize in flight), and the
     /// main-log entries it passed at or above begin: summed over a pass, the hash chains standing.
-    /// <see cref="ReadCacheCleared"/> counts, of <see cref="Cleared"/>, entries headed by read-cache copies whose main-log chain lies below begin.</summary>
-    public readonly record struct IndexScrubStep(long Cleared, long Lost, long Next, bool Done, bool Refused, long Standing = 0, long ReadCacheCleared = 0);
+    /// <see cref="ReadCacheCleared"/> counts, of <see cref="Cleared"/>, entries headed by read-cache copies whose main-log chain lies below begin;
+    /// <see cref="ReservedCleared"/> counts, of it, slots a write reserved for its key's tag and left with no record.</summary>
+    public readonly record struct IndexScrubStep(long Cleared, long Lost, long Next, bool Done, bool Refused, long Standing = 0, long ReadCacheCleared = 0, long ReservedCleared = 0);
 
     public partial class TsavoriteKV<TStoreFunctions, TAllocator> : TsavoriteBase
         where TStoreFunctions : IStoreFunctions
@@ -24,6 +25,8 @@ namespace Tsavorite.core
         /// (<see cref="IndexScrubStep.Next"/>), so a kill resumes at the last step it kept. Epoch-protected for the step, so an index
         /// resize cannot swap the table under it; refused while one is in flight. Tentative entries are left alone. A read-cache-headed entry
         /// whose main-log chain starts below begin is cleared too: its copies are of records a window dropped, and would still be read.
+        /// So is a reserved slot (a tag with no address, left by a write that then declined): a write still holding it retries, for its head
+        /// CAS is refused once the slot is empty or another tag's (<see cref="HashEntryInfo"/>.TryCAS).
         /// </summary>
         public unsafe IndexScrubStep ScrubEntriesBelowBegin(long from, long buckets)
         {
@@ -38,7 +41,7 @@ namespace Tsavorite.core
                 var tableSize = state[version].size;
                 var begin = hlogBase.BeginAddress;
                 var end = Math.Min(tableSize, Math.Max(from, 0) + buckets);
-                long cleared = 0, lost = 0, standing = 0, readCacheCleared = 0;
+                long cleared = 0, lost = 0, standing = 0, readCacheCleared = 0, reservedCleared = 0;
                 for (var bucket = Math.Max(from, 0); bucket < end; bucket++)
                 {
                     var b = state[version].tableAligned + bucket;
@@ -48,7 +51,7 @@ namespace Tsavorite.core
                         {
                             HashBucketEntry entry = default;
                             entry.word = b->bucket_entries[slot];
-                            if (entry.word == 0 || entry.Tentative || entry.Address == LogAddress.kTempInvalidAddress)
+                            if (entry.word == 0 || entry.Tentative)
                                 continue;
                             var head = entry.IsReadCache ? MainLogUnderReadCache(entry.word) : entry.Address;
                             if (head < 0)
@@ -56,7 +59,7 @@ namespace Tsavorite.core
                             if (head >= begin) { standing++; continue; }
                             // Latch-free read cache: the entry is the only structural CAS (CASRecordIntoChain), so an insert under the copies moves the word.
                             if (Interlocked.CompareExchange(ref b->bucket_entries[slot], 0, entry.word) == entry.word)
-                            { cleared++; MarkChainDirty(bucket); if (entry.IsReadCache) readCacheCleared++; }
+                            { cleared++; MarkChainDirty(bucket); if (entry.IsReadCache) readCacheCleared++; else if (head == LogAddress.kTempInvalidAddress) reservedCleared++; }
                             else lost++;
                         }
                         var overflow = b->bucket_entries[Constants.kOverflowBucketIndex] & LogAddress.kAddressBitMask;
@@ -64,7 +67,7 @@ namespace Tsavorite.core
                         b = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(overflow);
                     }
                 }
-                return new(cleared, lost, end, end >= tableSize, false, standing, readCacheCleared);
+                return new(cleared, lost, end, end >= tableSize, false, standing, readCacheCleared, reservedCleared);
             }
             finally
             {

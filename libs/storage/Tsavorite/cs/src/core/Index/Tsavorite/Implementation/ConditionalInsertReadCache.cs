@@ -41,12 +41,16 @@ namespace Tsavorite.core
                 operationState.initialEntryAddress = kInvalidAddress;
                 operationState.initialLatestLogicalAddress = sinceAddress > 0 ? sinceAddress - 1 : kInvalidAddress;
                 OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(storeFunctions.GetKeyHashCode64(key));
+                var admitted = false;
                 while (true)
                 {
                     if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))
                     {
                         if (status == OperationStatus.NOTFOUND)
                         {
+                            // Asked before the tag is made: a refused copy left the key's slot reserved with nothing to hang from it.
+                            if (!admitted && !(admitted = AdmitToReadCache(stackCtx.hei.hash)))
+                                return false;   // refused by the read cache's admission (counted there)
                             // A key the read cache can hold needs a tag to hang from, as a pending read's promotion has.
                             if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
                                 SplitBuckets(stackCtx.hei.hash);
@@ -70,7 +74,7 @@ namespace Tsavorite.core
                             _ = System.Threading.Interlocked.Increment(ref readCacheInsertsBelowMemory);
                             return false;   // the chain goes on below memory inside the bound: unknown without IO, so nothing is cached
                         }
-                        if (!AdmitToReadCache(stackCtx.hei.hash))
+                        if (!admitted && !AdmitToReadCache(stackCtx.hei.hash))
                             return false;   // refused by the read cache's admission (counted there)
                         if (TryCopyToReadCache(in source, sessionFunctions, ref operationState, ref stackCtx))
                         {

@@ -183,7 +183,7 @@ namespace Tsavorite.core
             var result = stackCtx.hei.TryCAS(newLogicalAddress);
             if (result)
                 newLogRecord.InfoRef.UnsealAndValidate();
-            else if (stackCtx.hei.entry.word == 0)
+            else if (stackCtx.hei.SlotLost)
                 NoteZeroCasRefused(site);
             return result;
         }

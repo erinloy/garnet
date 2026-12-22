@@ -423,6 +423,8 @@ namespace Tsavorite.core
                     recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
                 else
                     hei.SetToCurrent();
+                if (hei.SlotLost)
+                    return;     // emptied, or another tag's now: the chain this record was in has left the slot
                 entry.word = hei.entry.word;
             }
         }

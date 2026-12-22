@@ -33,7 +33,7 @@ namespace Tsavorite.core
         private void NoteZeroCasRefused(ZeroCasSite site) => _ = Interlocked.Increment(ref zeroCasRefused[(int)site]);
 
         /// <summary>
-        /// Head CASes refused because the found tag's slot had been emptied under the operation (see <see cref="HashEntryInfo"/>.TryCAS), by
+        /// Head CASes refused because the found tag's slot had been emptied, or taken by another tag, under the operation (see <see cref="HashEntryInfo"/>.TryCAS), by
         /// operation: main-log inserts retry and find the tag again; a read-cache copy is abandoned.
         /// </summary>
         public (long Upsert, long Delete, long Rmw, long CopyToTail, long ReadCacheCopy) ZeroCasRefusals
@@ -53,7 +53,9 @@ namespace Tsavorite.core
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
         {
             var (lost, now) = (stackCtx.hei.Address, stackCtx.hei.CurrentAddress);
-            if (IsReadCache(lost) && (IsReadCache(now) ? AbsoluteAddress(now) < AbsoluteAddress(lost) : now == stackCtx.recSrc.LatestLogicalAddress))
+            if (stackCtx.hei.SlotLost)
+                _ = Interlocked.Increment(ref casLostOther);   // the slot is empty or another tag's: what it holds now says nothing of this chain
+            else if (IsReadCache(lost) && (IsReadCache(now) ? AbsoluteAddress(now) < AbsoluteAddress(lost) : now == stackCtx.recSrc.LatestLogicalAddress))
                 _ = Interlocked.Increment(ref casLostEvicted);
             else if (IsReadCache(now))
             {
