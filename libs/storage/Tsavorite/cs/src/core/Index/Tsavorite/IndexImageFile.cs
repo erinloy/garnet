@@ -138,7 +138,7 @@ namespace Tsavorite.core
             {
                 var copy = store.CopyDirtyChains(this, sectorSize);
                 if (copy.Deferred) return copy;   // nothing was begun: the image keeps its last take, the table its marks
-                var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, store.OverflowBucketCount, startAddress, copy.Census, store.Log.TailAddress);
+                var header = new IndexImageHeader(take, mainBuckets, alignedMainBytes, copy.OverflowBuckets, startAddress, copy.Census, copy.Tail);
                 if (copy.Whole) WriteWhole(header);
                 else WritePartial(header);
                 (pending, pendingWhole, lastTake, kept) = (header, copy.Whole, take, !copy.Whole);   // a partial take's entries wait for Commit

@@ -344,7 +344,7 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.Full(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, TakeIndexImage);
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, () => TakeIndexImageForIndex(withImage: true));
         }
 
         /// <summary>
@@ -385,7 +385,7 @@ namespace Tsavorite.core
         internal bool TryInitiateIndexCheckpoint(out Guid token, out TaskCompletionSource<bool> completion, CancellationToken cancellationToken)
         {
             var stateMachine = Checkpoint.IndexOnly(this, out token);
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, () => TakeIndexImageForIndex(withImage: false));
         }
 
         /// <summary>
@@ -441,7 +441,7 @@ namespace Tsavorite.core
             }
             // a take without the image leaves its marks for the next take that has it; an older image still pairs with a later log
             // checkpoint (ImageThatPairs reads only its start and final addresses), so recovery replays a little further from it
-            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, indexImage ? TakeIndexImage : null);
+            return stateMachineDriver.Register(stateMachine, out completion, cancellationToken, () => { if (indexImage) TakeIndexImage(); LogCheckpointBegins(); return true; });
         }
 
         /// <summary>

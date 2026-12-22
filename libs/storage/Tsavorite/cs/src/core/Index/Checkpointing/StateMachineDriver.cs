@@ -169,19 +169,39 @@ namespace Tsavorite.core
         /// <see cref="stateMachineCompleted"/> when it ends, so the driver, asked after a run that failed fast, answers that
         /// nothing is running. The caller that started the run keeps this and is told how it ended whenever it asks.
         /// </summary>
-        internal bool Register(IStateMachine stateMachine, out TaskCompletionSource<bool> completion, CancellationToken token = default, Action whileClaimed = null)
+        internal bool Register(IStateMachine stateMachine, out TaskCompletionSource<bool> completion, CancellationToken token = default, Func<bool> whileClaimed = null)
         {
             completion = null;
             if (Interlocked.CompareExchange(ref this.stateMachine, stateMachine, null) != null)
             {
                 return false;
             }
-            // run before the machine starts and while no other can register: a resize that frees the table or the overflow allocator cannot run beside it
-            try { whileClaimed?.Invoke(); }
-            catch { Volatile.Write(ref this.stateMachine, null); throw; }
+            // run before the machine starts and while no other can register: a resize that frees the table or the overflow allocator cannot run
+            // beside it. False refuses the machine, as a driver that is running one does
+            var admitted = false;
+            try { admitted = whileClaimed is null || whileClaimed(); }
+            finally { if (!admitted) Volatile.Write(ref this.stateMachine, null); }
+            if (!admitted) return false;
             stateMachineCompleted = completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ = Task.Run(async () => await RunStateMachine(token).ConfigureAwait(false));
             return true;
+        }
+
+        /// <summary>Runs <paramref name="act"/> while no state machine runs and none can register, and answers what it answers; false, not run,
+        /// when one runs. For an act that is over at once: a machine asked for meanwhile is refused, as beside any other.</summary>
+        internal bool WhileIdle(Func<bool> act)
+        {
+            if (Interlocked.CompareExchange(ref stateMachine, NoMachine.Instance, null) != null) return false;
+            try { return act(); }
+            finally { Volatile.Write(ref stateMachine, null); }
+        }
+
+        sealed class NoMachine : IStateMachine
+        {
+            internal static readonly NoMachine Instance = new();
+            public SystemState NextState(SystemState start) => start;
+            public void GlobalBeforeEnteringState(SystemState next, StateMachineDriver stateMachineDriver) { }
+            public void GlobalAfterEnteringState(SystemState next, StateMachineDriver stateMachineDriver) { }
         }
 
         /// <summary>

@@ -21,7 +21,7 @@ namespace Tsavorite.core
 
     /// <summary>The census of one <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.CopyDirtyChains"/>: whether it copied every chain,
     /// how many chains and buckets it copied, and the clean census of what it copied.</summary>
-    public readonly record struct DirtyChainsCopy(bool Whole, long Chains, long Buckets, CleanIndexCheckpointCensus Census, bool Deferred = false);
+    public readonly record struct DirtyChainsCopy(bool Whole, long Chains, long Buckets, CleanIndexCheckpointCensus Census, bool Deferred = false, long OverflowBuckets = 0, long Tail = 0);
 
     public partial class TsavoriteBase
     {
@@ -94,12 +94,64 @@ namespace Tsavorite.core
         void TakeIndexImage()
         {
             if (IndexImage is not { } image) return;
+            if (IndexImageTakeRuns) return;   // one runs beside this checkpoint: it is left to its work, and a later checkpoint covers it
             if (IndexImageDefersWholeTake && IndexImageTakeIsWhole()) { IndexImageWholeTakesDeferred++; return; }
+            TakeInto(image);
+        }
+
+        void TakeInto(IndexImageFile image)
+        {
             lock (image)
             {
-                lock (indexImageCover) indexImageCoveredFirst = indexImageCoveredLast = Guid.Empty;   // a new take is covered by no log checkpoint yet
+                lock (indexImageCover) (indexImageCoveredFirst, indexImageCoveredLast, indexImageTaken) = (Guid.Empty, Guid.Empty, 0);   // a new take is covered by no log checkpoint yet
                 var copy = image.Take(this, Log.TailAddress, sectorSize);
-                if (copy.Deferred) IndexImageWholeTakesDeferred++; else LastIndexImageTake = copy;
+                if (copy.Deferred) { IndexImageWholeTakesDeferred++; return; }
+                LastIndexImageTake = copy;
+                lock (indexImageCover) indexImageTaken = image.Pending?.Take ?? 0;
+            }
+        }
+
+        /// <summary>An index checkpoint, alone or in a full one, and an image take keep one clean census, so neither begins beside the other.</summary>
+        bool TakeIndexImageForIndex(bool withImage)
+        {
+            if (IndexImageTakeRuns) return false;
+            if (withImage) TakeIndexImage();
+            LogCheckpointBegins();
+            return true;
+        }
+
+        int indexImageTakeRuns;
+        CancellationToken indexImageTakeStop;
+
+        /// <summary>A take runs beside the store's other work (<see cref="TakeIndexImageBeside"/>).</summary>
+        public bool IndexImageTakeRuns => Volatile.Read(ref indexImageTakeRuns) != 0;
+
+        /// <summary>A test's seam: called between two chains of a take, its epoch held.</summary>
+        internal Action IndexImageBetweenChainsForTest { get; set; }
+
+        /// <summary>
+        /// Brings the image current beside the store's other work: log checkpoints begin, land and are waited for while it copies (ziltch rg
+        /// 12-22, mesh broker: a 7 GB take inside its checkpoint held every durable write for over ten minutes). The take is pending when this
+        /// returns true; a log checkpoint that begins after that covers it, and <see cref="CommitIndexImage"/> names it.
+        /// <para>False, nothing taken: the store has no image, a state machine runs, or a take does. No index checkpoint begins while it runs.
+        /// A resize may: the copy holds the epoch from one look at the phase to the next, so a resize waits at its barrier until the copy has
+        /// seen it and stopped, and this throws; so does <paramref name="stop"/>. The image keeps the take it held, and the next one is whole.</para>
+        /// </summary>
+        public bool TakeIndexImageBeside(CancellationToken stop = default)
+        {
+            if (IndexImage is not { } image) return false;
+            // the driver is held for the look alone: no index checkpoint runs now, and from here each one sees the take and is refused
+            if (!stateMachineDriver.WhileIdle(() => Interlocked.CompareExchange(ref indexImageTakeRuns, 1, 0) == 0)) return false;
+            try
+            {
+                indexImageTakeStop = stop;
+                TakeInto(image);
+                return true;
+            }
+            finally
+            {
+                indexImageTakeStop = default;
+                Volatile.Write(ref indexImageTakeRuns, 0);
             }
         }
 
@@ -108,16 +160,22 @@ namespace Tsavorite.core
         /// take is committed as the log checkpoint's metadata is, which is the point a recovery of the newest log checkpoint opens.</summary>
         public bool IndexImageCommitIsTheCallers { get; set; }
 
-        // The first and the newest log checkpoint whose metadata landed after the pending take was written down: each ends past the take. Under
+        // The first and the newest log checkpoint that BEGAN after the pending take was written down: each ends past the take. One that began
+        // while the take still copied may end before it, so it covers nothing (indexImageTaken: the finished take, indexImageTakenAtBegin: the one
+        // finished when the running checkpoint began). Under
         // a lock of their own: a commit holds the image's for as long as it writes (mesh 12-22: tens of seconds), and no log checkpoint waits for that.
         readonly object indexImageCover = new();
         Guid indexImageCoveredFirst, indexImageCoveredLast;
+        long indexImageTaken, indexImageTakenAtBegin;
+
+        void LogCheckpointBegins() { lock (indexImageCover) indexImageTakenAtBegin = indexImageTaken; }
 
         void LogCheckpointLanded(Guid logToken)
         {
             if (IndexImage is not { } image) return;
             lock (indexImageCover)
             {
+                if (indexImageTaken == 0 || indexImageTakenAtBegin != indexImageTaken) return;
                 if (indexImageCoveredFirst == Guid.Empty) indexImageCoveredFirst = logToken;
                 indexImageCoveredLast = logToken;
             }
@@ -129,7 +187,7 @@ namespace Tsavorite.core
         /// the pending take was written down: a take is never named ahead of the log a recovery would read.</summary>
         public bool CommitIndexImage(Guid durableLogToken)
         {
-            if (IndexImage is not { } image || durableLogToken == Guid.Empty) return false;
+            if (IndexImage is not { } image || durableLogToken == Guid.Empty || IndexImageTakeRuns) return false;
             lock (image)
             {
                 lock (indexImageCover) if (durableLogToken != indexImageCoveredFirst && durableLogToken != indexImageCoveredLast) return false;
@@ -153,6 +211,7 @@ namespace Tsavorite.core
             {
                 var version = resizeInfo.version;
                 var table = state[version];
+                if (protect) StillTheTableAfterRefresh(version, table.tableAligned);   // a take beside a resize already at its barrier reads nothing
                 var whole = imageVersion != version || imageSize != table.size || imageTable != (nint)table.tableAligned;
                 if (whole && dirty.Length != (table.size + 63) >> 6)
                 {
@@ -161,6 +220,7 @@ namespace Tsavorite.core
                     var drained = 0;
                     epoch.BumpCurrentEpoch(() => Volatile.Write(ref drained, 1));
                     while (Volatile.Read(ref drained) == 0) { epoch.ProtectAndDrain(); Thread.Yield(); }
+                    if (protect) StillTheTableAfterRefresh(version, table.tableAligned);
                 }
                 var sector = (ulong)sectorSize;
                 var mainBytes = (ulong)(table.size * sizeof(HashBucket));
@@ -224,7 +284,8 @@ namespace Tsavorite.core
                         }
                     }
                 }
-                return new(whole, chains, buckets, EndCleanCheckpoint());
+                // read under the epoch the copy still holds: a resize after it may give overflow buckets back
+                return new(whole, chains, buckets, EndCleanCheckpoint(), OverflowBuckets: OverflowBucketCount, Tail: hlogBase.GetTailAddress());
             }
             finally
             {
@@ -267,11 +328,14 @@ namespace Tsavorite.core
         /// table now. The next take is whole (the image's table is forgotten), and this one fails as a take that threw always did.</summary>
         unsafe void StillTheTableAfterRefresh(int version, HashBucket* tableAligned)
         {
+            IndexImageBetweenChainsForTest?.Invoke();
             epoch.ProtectAndDrain();
             var phase = stateMachineDriver.SystemState.Phase;
-            if (resizeInfo.version == version && state[version].tableAligned == tableAligned && phase != Phase.PREPARE_GROW && phase != Phase.IN_PROGRESS_GROW)
+            var stopped = indexImageTakeStop.IsCancellationRequested;
+            if (!stopped && resizeInfo.version == version && state[version].tableAligned == tableAligned && phase != Phase.PREPARE_GROW && phase != Phase.IN_PROGRESS_GROW)
                 return;
             imageVersion = -1;
+            if (stopped) throw new OperationCanceledException("an index image take was stopped between chains; the image keeps the take it held", indexImageTakeStop);
             throw new TsavoriteException($"an index image take stopped between chains: the table began to change under it (phase {phase}); the next take is whole");
         }
 
