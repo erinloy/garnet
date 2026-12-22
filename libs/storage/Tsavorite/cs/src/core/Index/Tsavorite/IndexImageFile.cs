@@ -250,11 +250,28 @@ namespace Tsavorite.core
             WriteSlots(image, null);    // the side written names no take until the whole copy is written and flushed
         }
 
+        // ziltch rg 12-22 (mesh broker): an overflow bucket no chain reaches is not in a whole take, and a seek past it flushed the file's
+        // buffer: 17M of them among 91M made 12,000 writes a second of 154 B, a checkpoint of over 10 minutes. Nothing reads such a bucket, so a
+        // gap up to this is written as zeros and the take stays one sequential run.
+        internal const int GapFillBytes = 1 << 20;
+        static readonly byte[] zeros = new byte[1 << 16];
+
+        /// <summary>Seeks the whole takes of this file made: each flushes its write buffer.</summary>
+        internal long WholeTakeSeeks { get; private set; }
+
+        void WholeTo(long position)
+        {
+            var gap = position - image.Position;
+            if (gap == 0) return;
+            if (gap < 0 || gap > GapFillBytes || image.Position < HeaderBytes) { WholeTakeSeeks++; SeekImage(position); return; }
+            for (; gap > 0; gap -= zeros.Length) image.Write(zeros, 0, (int)Math.Min(gap, zeros.Length));
+        }
+
         void IIndexImageSink.Bucket(ulong offset, HashBucket* bucket)
         {
             if (whole)
             {
-                SeekImage(HeaderBytes + (long)offset);
+                WholeTo(HeaderBytes + (long)offset);
                 image.Write(new ReadOnlySpan<byte>(bucket, BucketBytes));
                 return;
             }
