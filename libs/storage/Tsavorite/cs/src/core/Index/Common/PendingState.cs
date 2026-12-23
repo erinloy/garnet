@@ -59,6 +59,10 @@ namespace Tsavorite.core
             /// <summary>The user Context that was sent to this operation if it was RUMD.</summary>
             internal TContext userContext;
 
+            /// <summary>BeginAddress as a READ took it before it found its key's chain: when it has moved by the time the chain ends, the chain may be one a
+            /// compaction has since replaced, so its end is no answer.</summary>
+            internal long beginAddress;
+
             /// <summary>Lower-bound address for conditional ops (CONDITIONAL_INSERT / CONDITIONAL_SCAN_PUSH).</summary>
             internal long minAddress;
 

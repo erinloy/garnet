@@ -70,6 +70,7 @@ namespace Tsavorite.core
             if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
+            var beginAddress = hlogBase.BeginAddress;   // before the chain is found: see ReadsBelowBegin
             if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))
                 return status;
             ReadInfo readInfo = new()
@@ -165,14 +166,21 @@ namespace Tsavorite.core
                     if (hlogBase.IsNullDevice)
                         return OperationStatus.NOTFOUND;
                     CreatePendingReadContext(key, keyHash, ref input, ref output, userContext, ref operationState, sessionFunctions,
-                        stackCtx.recSrc.LogicalAddress, stackCtx.hei.Address, stackCtx.recSrc.LatestLogicalAddress);
+                        stackCtx.recSrc.LogicalAddress, stackCtx.hei.Address, stackCtx.recSrc.LatestLogicalAddress, beginAddress);
                     return OperationStatus.RECORD_ON_DISK;
                 }
 
                 // No record found
                 Debug.Assert(!sessionFunctions.IsTransactionalLocking || LockTable.IsLocked(ref stackCtx.hei), "A Transactional-session Read() of a non-existent key requires a LockTable lock");
                 if (stackCtx.recSrc.LogicalAddress != LogAddress.kInvalidAddress)
+                {
+                    if (hlogBase.BeginAddress != beginAddress && !ReadsBelowBegin.AnswersAMovedChainForTest)
+                    {
+                        ReadsBelowBegin.RecordReadAgain();
+                        return OperationStatus.RETRY_NOW;
+                    }
                     ReadsBelowBegin.Record();   // the key had a record; its chain ends below BeginAddress
+                }
                 return OperationStatus.NOTFOUND;
             }
             finally
@@ -280,7 +288,7 @@ namespace Tsavorite.core
                 // are also gated behind !IsReadAtAddress in ContinuePendingRead (TryFindRecordInMemory is skipped),
                 // so they are passed as kInvalidAddress.
                 CreatePendingReadContext(key, keyHash: 0L, ref input, ref output, userContext, ref operationState, sessionFunctions,
-                    readAtAddress, initialEntryAddress: kInvalidAddress, initialLatestLogicalAddress: kInvalidAddress);
+                    readAtAddress, initialEntryAddress: kInvalidAddress, initialLatestLogicalAddress: kInvalidAddress, beginAddress: kInvalidAddress);
                 return OperationStatus.RECORD_ON_DISK;
             }
 
@@ -347,7 +355,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void CreatePendingReadContext<TKey, TInput, TOutput, TContext, TSessionFunctionsWrapper>(TKey key, long keyHash, ref TInput input, ref TOutput output, TContext userContext,
                 ref OperationState<TInput, TOutput, TContext> operationState, TSessionFunctionsWrapper sessionFunctions,
-                long logicalAddress, long initialEntryAddress, long initialLatestLogicalAddress)
+                long logicalAddress, long initialEntryAddress, long initialLatestLogicalAddress, long beginAddress)
              where TKey : IKey
 #if NET9_0_OR_GREATER
                 , allows ref struct
@@ -361,6 +369,7 @@ namespace Tsavorite.core
             ref var pendingState = ref op.pendingState;
             pendingState.type = OperationType.READ;
             pendingState.keyHash = keyHash;
+            pendingState.beginAddress = beginAddress;
             pendingState.CopyInputsForReadOrRMW(key, ref input, ref output, userContext, sessionFunctions, hlogBase.bufferPool);
 
             operationState.pendingOp = op;
