@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using Garnet.test;
 using NUnit.Framework;
@@ -112,6 +113,69 @@ namespace Tsavorite.test
             for (var i = 0; i < Keys + Keys / 4; i += 37)
                 ClassicAssert.IsTrue(Read(store, i), $"key {i} after an open from the image");
             ClassicAssert.IsTrue(Read(store, Keys + Keys / 4 - 1), "the last key written after the take, read by its replay");
+        }
+
+        private static (string Name, long Length, string Hash)[] Files(string path) =>
+            [.. Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path) + "*").Order().Select(f => (f, new FileInfo(f).Length,
+                System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f)))))];
+
+        /// <summary>rg 12-23: a store opened to be read had no image, and since its writer takes no ht.dat beside one, such an open replayed the
+        /// whole log. It opens from the image, and creates and changes no file.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task A_store_opened_to_be_read_opens_from_its_image_and_writes_none_of_its_files()
+        {
+            var path = await WrittenAsync(takeAfterCheckpoint: false);
+            File.Delete(path + ".b");   // a side that does not exist is not made
+            var before = Files(path);
+            using (var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false))
+            using (var store = Open(device))
+            using (var image = IndexImageFile.Open(path, readOnly: true))
+            {
+                store.IndexImage = image;
+                _ = await store.RecoverAsync();
+                ClassicAssert.IsTrue(store.LastRecoveryOpenedImage, $"MUTANT: the open read no image ({store.LastImageRefusal})");
+                for (var i = 0; i < Keys + Keys / 4; i += 37)
+                    ClassicAssert.IsTrue(Read(store, i), $"key {i} after a read-only open from the image");
+                _ = Assert.Throws<System.InvalidOperationException>(() => image.Take(store, store.Log.TailAddress, (int)device.SectorSize));
+            }
+            ClassicAssert.AreEqual(before, Files(path), "the open changed a file of the image, or made one");
+        }
+
+        /// <summary>A take written down whose log checkpoint landed may be patched in part way: only a writer may finish it, so an open that reads
+        /// refuses the image by name and replays. The writer's open after it still finishes the take.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task A_store_opened_to_be_read_refuses_an_image_whose_covered_take_is_unfinished()
+        {
+            var path = Path.Join(MethodTestDir, "unfinished.img");
+            using (var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false))
+            using (var store = Open(device))
+            {
+                store.TracksDirtyChains = true;
+                store.IndexImageCommitIsTheCallers = true;   // the caller dies before it commits the second take
+                store.IndexImage = IndexImageFile.Open(path);
+                Upsert(store, 0, Keys);
+                var (ok, token) = await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver);
+                ClassicAssert.IsTrue(ok && store.CommitIndexImage(token), "the first take is committed");
+                Upsert(store, Keys, Keys / 4);
+                ClassicAssert.IsTrue((await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver)).success, "the second checkpoint lands");
+                ClassicAssert.IsNotNull(store.IndexImage.Pending, "CONTROL: its take waits for the commit");
+            }
+            var before = Files(path);
+            foreach (var readOnly in new[] { true, false })
+            {
+                using var device = Devices.CreateLogDevice(Path.Join(MethodTestDir, "hlog.log"), deleteOnClose: false);
+                using var store = Open(device);
+                store.IndexImage = IndexImageFile.Open(path, readOnly);
+                _ = await store.RecoverAsync();
+                ClassicAssert.AreEqual(!readOnly, store.LastRecoveryOpenedImage, store.LastImageRefusal);
+                if (readOnly) StringAssert.Contains("not finished", store.LastImageRefusal);
+                for (var i = 0; i < Keys + Keys / 4; i += 37) ClassicAssert.IsTrue(Read(store, i), $"key {i}, read-only {readOnly}");
+                if (readOnly) ClassicAssert.AreEqual(before, Files(path), "the refused open changed a file of the image");
+            }
         }
 
         [Test]

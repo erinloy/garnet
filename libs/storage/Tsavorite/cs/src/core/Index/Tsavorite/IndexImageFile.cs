@@ -68,13 +68,27 @@ namespace Tsavorite.core
         /// <summary>A test's kill: called at each named step of a take; a throw there leaves the files as a kill at that step would.</summary>
         internal Action<string> KillAt;
 
-        IndexImageFile(string path)
+        // rg 12-23: an open that may write nothing to its store still opens its table from the image. Every file is opened to read, a side or a
+        // redo that does not exist is null, and PairWith decides in memory (PairToRead).
+        readonly bool readOnly;
+
+        IndexImageFile(string path, bool readOnly)
         {
+            if (this.readOnly = readOnly)
+            {
+                image = sides[0] = ToRead(path);
+                sides[1] = ToRead(path + ".b");
+                redo = ToRead(path + ".redo");
+                return;
+            }
             sides[0] = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
             sides[1] = new FileStream(path + ".b", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
             image = sides[0];
             redo = new FileStream(path + ".redo", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, 1, FileOptions.None);
         }
+
+        static FileStream ToRead(string path) => !File.Exists(path) ? null
+            : new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16, FileOptions.RandomAccess);
 
         /// <summary>The take the image holds, or null when it holds none (never written, or its first whole take was cut).</summary>
         public IndexImageHeader? Current => current;
@@ -87,12 +101,13 @@ namespace Tsavorite.core
         public long TakesDropped { get; private set; }
 
         /// <summary>The path of the side that holds the current take, whose table starts at <see cref="HeaderBytes"/>.</summary>
-        public string Path => sides[side].Name;
+        public string Path => sides[side]?.Name;
 
-        /// <summary>Opens the image at <paramref name="path"/>: its newest named take is <see cref="Current"/> until <see cref="PairWith"/> decides.</summary>
-        public static IndexImageFile Open(string path)
+        /// <summary>Opens the image at <paramref name="path"/>: its newest named take is <see cref="Current"/> until <see cref="PairWith"/> decides.
+        /// <paramref name="readOnly"/> creates and writes no file: for a store opened to be read, which takes no image.</summary>
+        public static IndexImageFile Open(string path, bool readOnly = false)
         {
-            var file = new IndexImageFile(path);
+            var file = new IndexImageFile(path, readOnly);
             try
             {
                 var (a, b) = (ReadHeader(file.sides[0]), ReadHeader(file.sides[1]));
@@ -133,6 +148,7 @@ namespace Tsavorite.core
             }
             if (current is null) store.MarkImageWhole();   // the file holds no take: no partial copy can patch it
             entryCount = 0;
+            if (readOnly) throw new InvalidOperationException($"the index image at {Path} was opened to be read: it takes nothing");
             var take = Math.Max(current?.Take ?? 0, lastTake) + 1;   // never reused, so a redo left from before a whole take matches none
             var kept = false;
             try
@@ -214,6 +230,7 @@ namespace Tsavorite.core
         /// whose entries name the dropped history's addresses. A redo that is not applied here goes the same way.</para></summary>
         internal void PairWith(long logFinal)
         {
+            if (readOnly) { PairToRead(logFinal); return; }
             IndexImageHeader?[] named = [ReadHeader(sides[0]), ReadHeader(sides[1])];
             PastTheLog = null;
             for (var i = 0; i < 2; i++)
@@ -227,6 +244,31 @@ namespace Tsavorite.core
             // open that changes nothing writes nothing. Any other redo is of a take this history does not hold, and goes
             if (redo.Length > 0 && (stands < 0 || RedoAt(logFinal) == Redo.Dead)) { redo.SetLength(0); redo.Flush(flushToDisk: true); }
         }
+
+        /// <summary><see cref="PairWith"/> with nothing written: the newest named take the log covers stands, and one past the log is passed over,
+        /// not un-named. A redo after it that the log covers may be patched in part way (a kill inside <see cref="Commit"/>) and only a
+        /// writer may finish it, so then no take stands and <see cref="UnfinishedTake"/> names it.</summary>
+        void PairToRead(long logFinal)
+        {
+            (current, PastTheLog, UnfinishedTake) = (null, null, null);
+            for (var i = 0; i < 2; i++)
+            {
+                if (ReadHeader(sides[i]) is not { } named) continue;
+                if (named.FinalAddress > logFinal) PastTheLog = named;
+                else if (current is not { } held || named.Take > held.Take) (side, image, current) = (i, sides[i], named);
+            }
+            const int Prefix = 16 + HeaderFields * 8;
+            if (current is not { } now || redo is not { Length: >= Prefix }) return;
+            var prefix = new byte[Prefix];
+            redo.Position = 0;
+            redo.ReadExactly(prefix);
+            if (BinaryPrimitives.ReadUInt64LittleEndian(prefix) != RedoMagic) return;
+            var next = ReadHeaderFields(prefix.AsSpan(8));
+            if (next.Take > now.Take && next.FinalAddress <= logFinal) (current, UnfinishedTake) = (null, next.Take);
+        }
+
+        /// <summary>The take whose patch a read-only open found written down and may not finish, for the refusal's reason; else null.</summary>
+        public long? UnfinishedTake { get; private set; }
 
         /// <summary>Takes that gave their name up at an open because they ended past the log it recovered.</summary>
         public long TakesPastTheLog { get; private set; }
@@ -422,7 +464,7 @@ namespace Tsavorite.core
 
         static IndexImageHeader? ReadHeader(FileStream image)
         {
-            if (image.Length < HeaderBytes) return null;
+            if (image is null || image.Length < HeaderBytes) return null;
             var slots = new byte[2 * SlotBytes];
             image.Position = 0;
             image.ReadExactly(slots);
@@ -490,9 +532,9 @@ namespace Tsavorite.core
 
         public void Dispose()
         {
-            sides[0].Dispose();
-            sides[1].Dispose();
-            redo.Dispose();
+            sides[0]?.Dispose();
+            sides[1]?.Dispose();
+            redo?.Dispose();
             FreeEntries();
         }
     }
