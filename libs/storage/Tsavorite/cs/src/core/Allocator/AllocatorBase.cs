@@ -2669,6 +2669,18 @@ namespace Tsavorite.core
                     goto RereadCurrent;
                 }
 
+                // A HEADER NO STORE WRITES IS NOT A RECORD. A read of a key came here from the hash index or from a link, so a record was written
+                // here; a null header, or a key that is not inline in an allocator with no object map to hold it, is what is left of one. The chain
+                // behind it holds an older version or nothing, so following it answers a lost key as absent or as it was (Ziltch 2026-12-25: the
+                // newest of three versions torn at 1,197,208 below a clean index, the store opened and the key read as not found).
+                if (!ctx.requestKey.IsEmpty && ctx.logicalAddress >= BeginAddress && (recordInfo.IsNull || (!IsObjectAllocator && !recordInfo.Invalid && !dataHeader.KeyIsInline)))
+                    throw new TsavoriteRecordLostException(
+                        $"Pending read of {AddressString(ctx.logicalAddress)} found no record: its header is " +
+                        (recordInfo.IsNull ? "null" : "one no store of spans writes (its key is not inline)") + ". It was reached from " +
+                        (ctx.linkedFromAddress == kInvalidAddress ? "the hash index" : $"the previous-address link of the record at {AddressString(ctx.linkedFromAddress)}") +
+                        ". The read fails rather than answering not found, or an older version.",
+                        ctx.logicalAddress, ctx.linkedFromAddress);
+
                 // Initialize to "invalid record or key does not match so get previous record" address to read
                 prevAddressToRead = recordInfo.PreviousAddress;
 
