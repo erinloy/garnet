@@ -432,6 +432,8 @@ namespace Tsavorite.core
                     return OperationStatus.SUCCESS;
                 if (GivesUpWhenTailBusy(internalStatus, ref operationState))
                     return OperationStatus.CANCELED;
+                if (TagIsGone(ref internalStatus, ref operationState, sessionFunctions, ref stackCtx))
+                    return OperationStatus.SUCCESS;
                 if (!OperationStatusUtils.IsRetry(internalStatus) && BoundWasCut(ref operationState))
                     return OperationStatus.CANCELED;
                 if (!OperationStatusUtils.IsRetry(internalStatus))

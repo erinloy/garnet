@@ -59,6 +59,7 @@ namespace Tsavorite.core
             internal const ushort kReportsTombstone = 0x0004;
             internal const ushort kDropsTombstone = 0x0008;
             internal const ushort kGivesUpWhenTailBusy = 0x0010;   // a cache-warm copy: RETRY_LATER or ALLOCATE_FAILED ends it CANCELED, no loop
+            internal const ushort kMakesItsTag = 0x0020;   // a conditional insert: a key with no tag gets one; a carry of a log record never makes one
 #pragma warning restore IDE1006 // Naming Styles
 
             internal ReadCopyOptions readCopyOptions;   // Two byte enums

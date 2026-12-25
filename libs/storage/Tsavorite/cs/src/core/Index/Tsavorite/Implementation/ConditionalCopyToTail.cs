@@ -126,6 +126,8 @@ namespace Tsavorite.core
                         return OperationStatus.SUCCESS;
                     if (GivesUpWhenTailBusy(status, ref operationState))
                         return OperationStatus.CANCELED;
+                    if (TagIsGone(ref status, ref operationState, sessionFunctions, ref stackCtx2))
+                        return OperationStatus.SUCCESS;
                 }
                 while (HandleImmediateNonPendingRetryStatus<TInput, TOutput, TContext, TSessionFunctionsWrapper>(status, sessionFunctions));
 
@@ -145,13 +147,45 @@ namespace Tsavorite.core
 
                 // Retry on the entry the search just read. The lost CAS left stackCtx.hei on the old head, so a retry from it could only lose
                 // again, under one epoch, forever: no fold-over flushed and every writer waited in WaitToAllocate (dev mesh 11-13, three wedges).
-                if (status == OperationStatus.SUCCESS)
-                {
-                    stackCtx.hei = stackCtx2.hei;
-                    stackCtx.recSrc.LatestLogicalAddress = stackCtx2.recSrc.LatestLogicalAddress;
-                }
+                // A search that ended without that entry must not come here: it was the same loop again (router 12-25, TagIsGone).
+                if (status != OperationStatus.SUCCESS)
+                    throw new TsavoriteException($"ConditionalCopyToTail: the search after a lost CAS ended {status}, with no hash entry to retry on");
+                stackCtx.hei = stackCtx2.hei;
+                stackCtx.recSrc.LatestLogicalAddress = stackCtx2.recSrc.LatestLogicalAddress;
             }
         }
+
+        /// <summary>
+        /// NOTFOUND after a conditional copy's search: the key's tag left the index since the copy found or made it. The live scrub takes a slot whose
+        /// record lies below the begin address, and one a writer reserved and has hung nothing from yet; a lazy reclaim takes the first kind.
+        /// An insert makes the tag again and searches again on the live entry, because another session may have appended under it meanwhile.
+        /// A carry ends (true), counted: no read starts anywhere but the tag, so the record it would copy is one no read reaches.
+        /// Before 2026-12-25 the retry kept the entry it had read first and lost its CAS against an empty slot forever.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TagIsGone<TInput, TOutput, TContext, TSessionFunctionsWrapper>(ref OperationStatus status, ref OperationState<TInput, TOutput, TContext> operationState,
+                TSessionFunctionsWrapper sessionFunctions, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            if (status != OperationStatus.NOTFOUND)
+                return false;
+            if ((operationState.operationFlags & OperationState<TInput, TOutput, TContext>.kMakesItsTag) == 0)
+            {
+                _ = Interlocked.Increment(ref compactionSourcesWithoutTag);
+                return true;
+            }
+            _ = Interlocked.Increment(ref insertTagsMadeAgain);
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+                SplitBuckets(stackCtx.hei.hash);
+            FindOrCreateTag(ref stackCtx.hei, hlogBase.BeginAddress);
+            status = OperationStatus.RETRY_NOW;
+            return false;
+        }
+
+        long insertTagsMadeAgain;
+
+        /// <summary>Conditional inserts whose key's tag was cleared under them, and that made it again: each was an endless retry before 2026-12-25.</summary>
+        public long InsertTagsMadeAgain => Interlocked.Read(ref insertTagsMadeAgain);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Status CompactionConditionalCopyToTail<TInput, TOutput, TContext, TSessionFunctionsWrapper, TSourceLogRecord>(
@@ -165,6 +199,8 @@ namespace Tsavorite.core
             operationState.uncutSince = uncutSince;
             if (givesUpWhenTailBusy)
                 operationState.operationFlags |= OperationState<TInput, TOutput, TContext>.kGivesUpWhenTailBusy;
+            if (createTag)
+                operationState.operationFlags |= OperationState<TInput, TOutput, TContext>.kMakesItsTag;   // it holds across a pend, as the bound does
             // Plumb the source logical address so PostCopyToTail can name per-flush snapshot files
             // (used by RangeIndex's BfTree compaction path).
             operationState.originalAddress = currentAddress;
