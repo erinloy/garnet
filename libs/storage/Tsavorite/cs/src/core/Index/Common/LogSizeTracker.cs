@@ -160,11 +160,13 @@ namespace Tsavorite.core
             Debug.Assert(runState == (int)RunState.NotStarted, "Cannot restart LogSizeTracker");
             resizeTaskEvent.Initialize();
             runState = (int)RunState.Running;
-            // Do NOT pass cancellationToken as Task.Run's second argument. If the token is already canceled when the queued
-            // task is dequeued (e.g. ctsCommit was cancelled in StoreWrapper.Dispose before the resizer got a thread), Task.Run
+            // On a thread of its own, never the pool's: writers with no free page stand in WaitToAllocate on the pool's threads until this loop frees
+            // one, and on the pool it waited behind them for a thread (Ziltch 2026-12-27: 61 of 61 workers busy, the signalled resizer in their queue).
+            // Do NOT pass cancellationToken as StartNew's second argument. If the token is already canceled when the queued
+            // task is dequeued (e.g. ctsCommit was cancelled in StoreWrapper.Dispose before the resizer got a thread), it
             // transitions the task to Canceled WITHOUT ever running its body, so OnStopped() would never run and a Stop(wait: true)
-            // caller would spin forever. The body observes cancellation itself via the awaited WaitAsync and always reaches OnStopped().
-            resizerTask = Task.Run(() => ResizerTask(cancellationToken));
+            // caller would spin forever. The body observes cancellation itself in its Wait and always reaches OnStopped().
+            resizerTask = Task.Factory.StartNew(() => ResizerLoop(cancellationToken), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
 
         /// <summary>Stop the resizer task</summary>
@@ -259,19 +261,19 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Performs resizing by waiting for an event that is signaled whenever memory utilization changes.
-        /// This is invoked on the threadpool to avoid blocking calling threads during the resize operation.
+        /// This runs on its own thread, so neither the calling threads nor a full threadpool hold the resize up.
         /// </summary>
-        async Task ResizerTask(CancellationToken cancellationToken)
+        void ResizerLoop(CancellationToken cancellationToken)
         {
             while (true)
             {
                 try
                 {
                     // Note: CompletionEvent functions as an AutoResetEvent, so any signals that arrive between 
-                    // these calls to WaitAsync will be lost. ResizeIfNeeded retries as long as we are over budget, 
-                    // but there is still a chance we'll miss a growth+signal between that check and the next WaitAsync.
-                    // The timeout mitigates this but it would be better to find an awaitable ManualResetEvent.
-                    await resizeTaskEvent.WaitAsync(TimeSpan.FromSeconds(ResizeTaskDelaySeconds), cancellationToken).ConfigureAwait(false);
+                    // these calls to Wait will be lost. ResizeIfNeeded retries as long as we are over budget, 
+                    // but there is still a chance we'll miss a growth+signal between that check and the next Wait.
+                    // The timeout mitigates this.
+                    _ = resizeTaskEvent.Wait(TimeSpan.FromSeconds(ResizeTaskDelaySeconds), cancellationToken);
                     if (runState == (int)RunState.Running)
                         ResizeIfNeeded(cancellationToken);
                     if (runState != (int)RunState.Running)
