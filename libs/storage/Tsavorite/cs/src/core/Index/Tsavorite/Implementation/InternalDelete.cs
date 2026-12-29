@@ -119,9 +119,19 @@ namespace Tsavorite.core
 
                     operationState.logicalAddress = stackCtx.recSrc.LogicalAddress;
 
-                    // If we already have a deleted record, there's nothing to do.
+                    // If we already have a deleted record, there's nothing to do - unless tombstones carry an ETag, for then this store is one of
+                    // several over one set of keys: another may have written the key since this tombstone, and only a delete stamped now is newer.
                     if (srcLogRecord.Info.Tombstone)
-                        return OperationStatus.NOTFOUND;
+                    {
+                        if (!TombstonesCarryETag)
+                            return OperationStatus.NOTFOUND;
+                        if (sessionFunctions.InPlaceDeleter(ref srcLogRecord, ref deleteInfo) || deleteInfo.Action == DeleteAction.CancelOperation)
+                        {
+                            status = OperationStatus.NOTFOUND;
+                            goto Done;
+                        }
+                        goto CreateNewRecord;
+                    }
 
                     // Mutable Region: Update the record in-place
 
@@ -161,9 +171,10 @@ namespace Tsavorite.core
                 }
                 else if (stackCtx.recSrc.HasMainLogSrc)
                 {
-                    // If we already have a deleted record, there's nothing to do.
+                    // If we already have a deleted record, there's nothing to do - unless tombstones carry an ETag (above): this one may be out of
+                    // the store already, and a delete that adds no record is one nobody else is told of.
                     srcLogRecord = stackCtx.recSrc.CreateLogRecord();
-                    if (srcLogRecord.Info.Tombstone)
+                    if (srcLogRecord.Info.Tombstone && !TombstonesCarryETag)
                         return OperationStatus.NOTFOUND;
                     goto CreateNewRecord;
                 }
@@ -285,8 +296,9 @@ namespace Tsavorite.core
                 // Success should always Seal the old record. This may be readcache or readonly, which is OK.
                 if (stackCtx.recSrc.HasMainLogSrc)
                 {
-                    // Immediately dispose all resources on the source record before sealing.
-                    OnDispose(ref srcLogRecord, DisposeReason.Deleted);
+                    // Immediately dispose all resources on the source record before sealing; a tombstone's went when it was made.
+                    if (!srcLogRecord.Info.Tombstone)
+                        OnDispose(ref srcLogRecord, DisposeReason.Deleted);
                     srcLogRecord.InfoRef.Seal();    // Not elided so Seal without invalidate
                 }
 
